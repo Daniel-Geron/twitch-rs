@@ -26,6 +26,15 @@ pub enum Source {
     Vod(String),
     /// a clip, by slug
     Clip(String),
+    /// a downloaded file, by path
+    File(String),
+}
+
+impl Source {
+    /// A file with only sound in it.
+    pub fn only_sound(&self) -> bool {
+        matches!(self, Source::File(p) if p.to_lowercase().ends_with(".m4a"))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +72,24 @@ pub struct State {
     seek_next: Option<f64>,
     /// where the seek in progress goes
     seek_sent: f64,
+    /// when the clock last moved, once the file is open (see `stands_still`)
+    moved: Option<Instant>,
+    /// how many times this video was nudged because it stood still
+    nudges: u32,
+}
+
+/// How long an opened video may stand still before it's nudged, and how many times.
+const STILL: Duration = Duration::from_millis(2500);
+const NUDGES: u32 = 3;
+
+impl State {
+    /// A recording, clip or file that should be playing (it's open, not paused, and the next
+    /// seconds are there) but whose clock doesn't move. Seeking gets it going.
+    fn stands_still(&self) -> bool {
+        let file = matches!(self.source, Some(Source::Vod(_) | Source::Clip(_) | Source::File(_)));
+        let should = !self.paused && !self.buffering && !self.eof && self.error.is_none() && self.seeking.is_none();
+        file && should && self.nudges < NUDGES && self.cache_end > self.time + 1.0 && self.moved.is_some_and(|m| m.elapsed() >= STILL)
+    }
 }
 
 /// How long a seek may take before we stop waiting for mpv to say it's done.
@@ -315,6 +342,20 @@ impl Player {
                             }
                         }
                     }
+                    if st.stands_still() {
+                        st.nudges += 1;
+                        st.moved = Some(Instant::now());
+                        note_still(&st);
+                        // (the sound device can be what it's waiting for)
+                        if st.nudges > 1 {
+                            let _ = tx2.send(json!(["ao-reload"]));
+                        }
+                        st.seeking = Some(Instant::now());
+                        st.seek_sent = st.time;
+                        if tx2.send(json!(["seek", st.time, "absolute+exact"])).is_err() {
+                            return;
+                        }
+                    }
                     drop(st);
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -416,6 +457,8 @@ impl Player {
                 speed: 1.0,
                 qualities,
                 playing,
+                // (mpv only tells when it changes)
+                paused: st.paused,
                 stalled: Some(Instant::now()),
                 load_started: Some(Instant::now()),
                 ..Default::default()
@@ -629,6 +672,8 @@ fn open(state: Arc<Mutex<State>>, cmd: Sender<Value>, wake: Wake, seq: u64, sour
         let r = match &source {
             Source::Live(login) => hls::open_live(login, o.quality, o.low_latency, o.block_ads),
             Source::Vod(id) => hls::open_vod(id, o.quality),
+            Source::File(path) if std::path::Path::new(path).is_file() => Ok(hls::Opened { url: path.clone(), variants: vec![], playing: String::new(), secs: 0.0 }),
+            Source::File(_) => Err("The file isn't there anymore. It was moved or deleted.".into()),
             Source::Clip(slug) => crate::tw::clip_files(slug).map(|files| {
                 let variants: Vec<hls::Variant> = files.into_iter().map(|(h, fps, url)| hls::Variant { name: if fps > 30 { format!("{h}p{fps}") } else { format!("{h}p") }, height: h, fps, kbps: 0, url }).collect();
                 let v = hls::pick(&variants, o.quality).cloned().unwrap_or_else(|| variants[0].clone());
@@ -660,6 +705,9 @@ fn open(state: Arc<Mutex<State>>, cmd: Sender<Value>, wake: Wake, seq: u64, sour
                 send(json!(["set_property", "start", if start > 1.0 && !live { format!("{start:.1}") } else { "none".into() }]));
                 send(json!(["set_property", "pause", false]));
                 send(json!(["loadfile", v.url, "replace"]));
+                // again: at the end of the video before, mpv pauses itself right after being
+                // told to play (`--keep-open`), and the new one would open paused
+                send(json!(["set_property", "pause", false]));
             }
             Err(e) => {
                 st.error = Some(e);
@@ -748,6 +796,7 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                 match v.get("name").and_then(Value::as_str).unwrap_or("") {
                     "time-pos" => {
                         if let Some(t) = f {
+                            st.moved = st.moved.map(|_| Instant::now());
                             // mid-seek, mpv still reports where it was (or an older target):
                             // keep showing where we're going, so the seek bar doesn't jump back
                             // and a quick second seek adds to the right place
@@ -772,7 +821,10 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                             st.duration = d;
                         }
                     }
-                    "pause" => st.paused = b,
+                    "pause" => {
+                        st.paused = b;
+                        st.moved = st.moved.map(|_| Instant::now());
+                    }
                     "speed" => st.speed = f.unwrap_or(1.0),
                     "volume" => st.volume = f.unwrap_or(100.0),
                     "mute" => st.muted = b,
@@ -781,6 +833,7 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                     }
                     "paused-for-cache" => {
                         st.buffering = b;
+                        st.moved = st.moved.map(|_| Instant::now());
                         st.stalled = b.then(Instant::now);
                     }
                     "demuxer-cache-time" => {
@@ -798,6 +851,7 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
                 st.seeking = None;
                 st.seek_next = None;
                 st.error = None;
+                st.moved = Some(Instant::now());
             }
             "start-file" => st.file_started = true,
             "playback-restart" => {
@@ -842,6 +896,18 @@ fn reader(pipe: std::fs::File, state: Arc<Mutex<State>>, cmd: Sender<Value>, wak
         if repaint {
             wake();
         }
+    }
+}
+
+/// Keeps a note of a video that stood still (in the cache folder's stood-still.log).
+fn note_still(st: &State) {
+    let path = crate::store::cache_dir().join("stood-still.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 << 10) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let when = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "{when} {:?} {} at {:.2}, loaded up to {:.2}, still loading: {}, try {}", st.source, st.playing, st.time, st.cache_end, st.loading, st.nudges);
     }
 }
 

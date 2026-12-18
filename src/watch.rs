@@ -5,6 +5,7 @@
 use crate::app::{Act, App, Msg, Page, spawn};
 use crate::bidi;
 use crate::chat::{self, Chat, Layer};
+use crate::download::Item;
 use crate::emotes::From;
 use crate::images::Glow;
 use crate::player::Source;
@@ -46,6 +47,8 @@ struct Snap {
     behind: bool,
     /// it can be rewound
     rewinds: bool,
+    /// a downloaded file
+    file: bool,
 }
 
 impl Snap {
@@ -80,6 +83,7 @@ impl App {
             live: n.live,
             behind,
             rewinds: n.live_vod.is_some(),
+            file: n.file().is_some(),
         })
     }
 
@@ -247,7 +251,11 @@ impl App {
             } else if pill(ui, b(-82.0), "Try again", true, dark).clicked() {
                 acts.push(Act::Reload);
             }
-            if pill(ui, b(82.0), "Go to the channel", false, dark).clicked() {
+            if st.file {
+                if pill(ui, b(82.0), "Downloads", false, dark).clicked() {
+                    acts.push(Act::Go(Page::Downloads));
+                }
+            } else if pill(ui, b(82.0), "Go to the channel", false, dark).clicked() {
                 if let Some(n) = &self.now {
                     acts.push(Act::Channel(n.user.login.clone()));
                 }
@@ -262,6 +270,8 @@ impl App {
                 ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(150));
             }
             spinner(ui, c, theme::pal(true));
+        } else if !self.fullscreen && self.only_sound() {
+            self.sound_picture(ui, r);
         } else {
             self.video_rect = Some(r);
         }
@@ -293,6 +303,21 @@ impl App {
                 });
             });
         }
+    }
+
+    fn only_sound(&self) -> bool {
+        self.now.as_ref().is_some_and(|n| n.source.only_sound())
+    }
+
+    /// In place of the video when there's only sound: the broadcast's picture, dimmed.
+    fn sound_picture(&mut self, ui: &mut Ui, r: Rect) {
+        let thumb = self.now.as_ref().map(|n| fresh(&n.thumb)).unwrap_or_default();
+        ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+        if !thumb.is_empty() && self.images.get(&thumb, 440).is_some() {
+            self.picture(ui, r, &thumb, 440, 0);
+            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(150));
+        }
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::AUDIO, icon_font((r.height() * 0.12).clamp(24.0, 52.0)), Color32::from_gray(225));
     }
 
     fn seekbar(&mut self, ui: &mut Ui, r: Rect, st: &Snap, acts: &mut Vec<Act>) {
@@ -514,29 +539,31 @@ impl App {
                 rx -= 40.0;
             }
         }
-        // quality: what there is for this stream
+        // quality: what there is for this stream (a file is as it was saved)
         let qr = Rect::from_center_size(pos2(rx - 10.0, row_y), vec2(66.0, 32.0));
-        let playing = if st.playing.is_empty() { quality_label(self.settings.quality) } else { st.playing.clone() };
-        let qresp = text_button(ui, qr, "quality", &playing, pal, fg, "Quality");
-        let mut new_q = None;
-        egui::Popup::menu(&qresp).show(|ui| {
-            ui.set_min_width(170.0);
-            if ui.selectable_label(self.settings.quality == 0, "Best").clicked() {
-                new_q = Some(0);
-            }
-            for (name, height) in &st.qualities {
-                let label = if *height == crate::hls::AUDIO { format!("{}  Audio only", icon::AUDIO) } else { name.clone() };
-                if ui.selectable_label(self.settings.quality == *height, label).clicked() {
-                    new_q = Some(*height);
+        let mut end = if st.file { rx + 19.0 } else { qr.left() };
+        if !st.file {
+            let playing = if st.playing.is_empty() { quality_label(self.settings.quality) } else { st.playing.clone() };
+            let qresp = text_button(ui, qr, "quality", &playing, pal, fg, "Quality");
+            let mut new_q = None;
+            egui::Popup::menu(&qresp).show(|ui| {
+                ui.set_min_width(170.0);
+                if ui.selectable_label(self.settings.quality == 0, "Best").clicked() {
+                    new_q = Some(0);
                 }
+                for (name, height) in &st.qualities {
+                    let label = if *height == crate::hls::AUDIO { format!("{}  Audio only", icon::AUDIO) } else { name.clone() };
+                    if ui.selectable_label(self.settings.quality == *height, label).clicked() {
+                        new_q = Some(*height);
+                    }
+                }
+            });
+            if let Some(q) = new_q.filter(|q| *q != self.settings.quality) {
+                self.settings.quality = q;
+                self.settings_dirty = true;
+                acts.push(Act::Reload);
             }
-        });
-        if let Some(q) = new_q.filter(|q| *q != self.settings.quality) {
-            self.settings.quality = q;
-            self.settings_dirty = true;
-            acts.push(Act::Reload);
         }
-        let mut end = qr.left();
         if !st.edge() {
             let sr = Rect::from_center_size(pos2(end - 28.0, row_y), vec2(50.0, 32.0));
             let sresp = text_button(ui, sr, "speed", &format!("{}×", trim_num(st.speed)), pal, fg, "Speed");
@@ -568,7 +595,11 @@ impl App {
         let (user, title, game, slug, tags, url) = (n.user.clone(), n.title.clone(), n.game.clone(), n.game_slug.clone(), n.tags.clone(), n.url());
         let (live, behind, started, viewers) = (n.live, n.behind(), n.started, n.viewers);
         let (video, clip) = (n.video.clone(), n.clip.clone());
+        let file = n.file().map(std::path::PathBuf::from);
         let uptime = n.uptime();
+        // a live stream: the recording of it so far
+        let so_far = n.live_vod.clone().filter(|_| live).map(|id| tw::Video { id, user: user.clone(), title: title.clone(), secs: uptime, recording: true, ..Default::default() });
+        let save = video.clone().or(so_far).map(Item::Video).or(clip.clone().map(Item::Clip));
 
         let w = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(w, 60.0), Sense::hover());
@@ -577,23 +608,42 @@ impl App {
         if live {
             ui.painter().circle_stroke(ar.center(), 28.5, Stroke::new(2.5, LIVE));
         }
-        if ui.interact(ar, Id::new("info-av"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if ui.interact(ar, Id::new("info-av"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !user.login.is_empty() {
             acts.push(Act::Channel(user.login.clone()));
         }
         // buttons at the right: follow, copy link, open in the browser
         let mut rx = r.right();
+        if let Some(f) = &file {
+            let br = Rect::from_center_size(pos2(rx - 19.0, r.center().y), vec2(36.0, 36.0));
+            if icon_button(ui, br, icon::FOLDER, 15.0, p, "Show in folder").clicked() {
+                crate::tools::show_in_folder(f);
+            }
+            rx -= 40.0;
+        }
         for (ic, tip) in [(icon::GLOBE, "Open in your browser"), (icon::LINK, "Copy link")] {
+            if file.is_some() {
+                break;
+            }
             let br = Rect::from_center_size(pos2(rx - 19.0, r.center().y), vec2(36.0, 36.0));
             if icon_button(ui, br, ic, 15.0, p, tip).clicked() {
                 acts.push(if ic == icon::LINK { Act::Copy(url.clone(), "Link copied") } else { Act::Browser(url.clone()) });
             }
             rx -= 40.0;
         }
+        if let Some(item) = save {
+            let br = Rect::from_center_size(pos2(rx - 19.0, r.center().y), vec2(36.0, 36.0));
+            if icon_button(ui, br, icon::DOWNLOAD, 15.0, p, if live { "Download the broadcast so far" } else { "Download" }).clicked() {
+                acts.push(Act::Download(item));
+            }
+            rx -= 40.0;
+        }
         let fr = Rect::from_center_size(pos2(rx - 62.0, r.center().y), vec2(112.0, 36.0));
-        self.follow_button(ui, fr, &user, acts);
+        if !user.login.is_empty() {
+            self.follow_button(ui, fr, &user, acts);
+        }
         let x = ar.right() + 14.0;
         let nr = line_at(ui, pos2(x, r.top() + 6.0), &user.name, bold(18.0), p.text, fr.left() - x - 12.0);
-        if ui.interact(nr, Id::new("info-name"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if ui.interact(nr, Id::new("info-name"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !user.login.is_empty() {
             acts.push(Act::Channel(user.login.clone()));
         }
         let mut facts = vec![];
@@ -617,6 +667,8 @@ impl App {
             facts.push(format!("{} views", short(c.views)));
             facts.push(ago(c.created));
             facts.push(format!("clipped by {}", c.curator));
+        } else if file.is_some() {
+            facts.push("Downloaded".into());
         }
         line_at(ui, pos2(x, r.top() + 33.0), &facts.join("  •  "), font(13.5), p.dim, fr.left() - x - 12.0);
 
@@ -1204,6 +1256,9 @@ impl App {
             let (all, _) = ui.allocate_exact_size(vec2(w, h + bar_h), Sense::hover());
             ui.painter().rect_filled(all.expand(1.0), 10.0, p.line);
             ui.painter().rect_filled(bar, egui::CornerRadius { nw: 0, ne: 0, sw: 10, se: 10 }, p.surface2);
+            if self.only_sound() {
+                self.sound_picture(ui, video);
+            }
             let resp = ui.interact(video, Id::new("mini-video"), Sense::click());
             if resp.clicked() {
                 acts.push(Act::Go(Page::Watch));
@@ -1232,7 +1287,7 @@ impl App {
                 acts.push(Act::Go(Page::Watch));
             }
         });
-        if self.now.is_some() {
+        if self.now.is_some() && !self.only_sound() {
             self.video_rect = Some(video);
         }
     }

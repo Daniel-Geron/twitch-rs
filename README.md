@@ -37,7 +37,7 @@
 
 ## Install
 
-1. Install the free programs it uses (once). [mpv](https://mpv.io) plays the video; yt-dlp is only needed to sign in.
+1. Install the free programs it uses (once). [mpv](https://mpv.io) plays the video; yt-dlp is only needed to sign in, and the ffmpeg that comes with it saves downloads as MP4.
 
    ```powershell
    winget install shinchiro.mpv yt-dlp.yt-dlp
@@ -63,6 +63,7 @@
 - Pop-out player that stays on top, and a mini player while you browse
 - Full screen with see-through controls, and chat beside the video
 - Videos and clips, with chat replay and resume where you left off
+- Download videos and clips (the quality you pick, audio only, or just a part) and play them in the app, offline too
 - Low latency, usually 2–5 s behind the broadcast
 - Ambient light around the video
 

@@ -65,6 +65,8 @@ pub struct Settings {
     pub miniplayer: bool,
     pub theater: bool,
     pub popout_rect: Option<[i32; 4]>,
+    /// where downloads go; empty: the Downloads folder
+    pub download_dir: String,
     // uBlock Origin
     pub block_ads: bool,
     pub ads_blocked: u64,
@@ -122,6 +124,7 @@ impl Default for Settings {
             miniplayer: true,
             theater: false,
             popout_rect: None,
+            download_dir: String::new(),
             block_ads: true,
             ads_blocked: 0,
             hidden_channels: vec![],
@@ -161,6 +164,32 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    pub fn downloads(&self) -> PathBuf {
+        let d = self.download_dir.trim().trim_matches('"');
+        if d.is_empty() { crate::tools::downloads_dir() } else { PathBuf::from(d) }
+    }
+}
+
+/// A recording or clip that was downloaded.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub title: String,
+    pub user: String,
+    pub path: String,
+    /// unix seconds
+    pub when: i64,
+    pub size: u64,
+    /// (downloads from before these were kept have none of them)
+    pub channel: User,
+    pub thumb: String,
+    pub game: String,
+    /// where you were in it, and how long it is
+    pub at: f64,
+    pub secs: f64,
+}
+
 /// Where you were in a recording.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -183,6 +212,8 @@ pub struct Library {
     /// newest first
     pub watched: Vec<Watched>,
     pub searches: Vec<String>,
+    /// downloads, newest first
+    pub saved: Vec<Saved>,
 }
 
 impl Library {
@@ -198,6 +229,14 @@ impl Library {
         self.watched.retain(|o| o.id != w.id);
         self.watched.insert(0, w);
         self.watched.truncate(200);
+    }
+
+    /// The same for a downloaded file.
+    pub fn remember_saved(&mut self, path: &str, at: f64, secs: f64) {
+        if let Some(s) = self.saved.iter_mut().find(|s| s.path == path) {
+            s.at = if secs > 0.0 && at > secs - 30.0 { 0.0 } else { at };
+            s.secs = secs;
+        }
     }
 
     pub fn position(&self, id: &str) -> Option<&Watched> {
@@ -243,7 +282,7 @@ pub fn save_library(l: &Library) {
 
 /// The sidebar's rows in the saved order; new ones go where they are by default.
 pub fn nav_order(saved: &[String]) -> Vec<&'static str> {
-    const ALL: [&str; 4] = ["home", "browse", "history", "settings"];
+    const ALL: [&str; 5] = ["home", "browse", "history", "downloads", "settings"];
     let mut out: Vec<&'static str> = saved.iter().filter_map(|s| ALL.iter().find(|a| *a == s).copied()).collect();
     for (i, a) in ALL.iter().enumerate() {
         if !out.contains(a) {
@@ -267,7 +306,18 @@ mod tests {
     }
 
     #[test]
+    fn downloads_go_on_where_you_were() {
+        // (one saved before places were kept)
+        let mut l: Library = serde_json::from_str(r#"{"saved":[{"title":"t","user":"u","path":"a.mp4","when":1,"size":2}]}"#).unwrap();
+        assert_eq!((l.saved[0].at, l.saved[0].channel.login.as_str()), (0.0, ""));
+        l.remember_saved("a.mp4", 100.0, 1000.0);
+        assert_eq!(l.saved[0].at, 100.0);
+        l.remember_saved("a.mp4", 990.0, 1000.0);
+        assert_eq!(l.saved[0].at, 0.0);
+    }
+
+    #[test]
     fn order_keeps_new_rows() {
-        assert_eq!(nav_order(&["settings".into(), "home".into(), "gone".into()]), ["settings", "browse", "history", "home"]);
+        assert_eq!(nav_order(&["settings".into(), "home".into(), "gone".into()]), ["settings", "browse", "history", "downloads", "home"]);
     }
 }

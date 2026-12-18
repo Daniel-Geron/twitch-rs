@@ -8,6 +8,8 @@ mod backend;
 mod bezel;
 mod bidi;
 mod chat;
+mod download;
+mod downloads;
 mod emotes;
 mod frame;
 mod hls;

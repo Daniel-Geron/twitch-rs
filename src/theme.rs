@@ -29,6 +29,8 @@ pub mod icon {
     pub const PIN: &str = "\u{E718}";
     pub const UNPIN: &str = "\u{E77A}";
     pub const AUDIO: &str = "\u{E8D6}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const FOLDER: &str = "\u{E838}";
     pub const DELETE: &str = "\u{E74D}";
     pub const HIDE: &str = "\u{ED1A}";
     pub const LIST: &str = "\u{E8FD}";

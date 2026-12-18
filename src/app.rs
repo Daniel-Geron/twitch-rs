@@ -5,6 +5,7 @@ use crate::anim::Sprites;
 use crate::auth;
 use crate::backend;
 use crate::chat::Chat;
+use crate::download::{self, Item};
 use crate::emotes::{self, Globals};
 use crate::hls::{self, LiveStatus};
 use crate::images::{Glow, Images, Pool};
@@ -46,7 +47,7 @@ impl<T> Load<T> {
         due
     }
 
-    fn set(&mut self, r: Result<T, String>) {
+    pub fn set(&mut self, r: Result<T, String>) {
         self.loading = false;
         self.at = Some(Instant::now());
         match r {
@@ -96,6 +97,7 @@ pub enum Page {
     Search(SearchState),
     Watch,
     History,
+    Downloads,
     Settings,
 }
 
@@ -110,6 +112,7 @@ impl Page {
             Page::Search(s) => format!("s {}", s.query),
             Page::Watch => "watch".into(),
             Page::History => "history".into(),
+            Page::Downloads => "downloads".into(),
             Page::Settings => "settings".into(),
         }
     }
@@ -153,6 +156,7 @@ impl Now {
             Source::Live(l) => format!("https://www.twitch.tv/{l}"),
             Source::Vod(id) => format!("https://www.twitch.tv/videos/{id}"),
             Source::Clip(s) => format!("https://clips.twitch.tv/{s}"),
+            Source::File(_) => String::new(),
         }
     }
 
@@ -167,7 +171,13 @@ impl Now {
             Source::Live(l) => l,
             Source::Vod(i) => i,
             Source::Clip(s) => s,
+            Source::File(p) => p,
         }
+    }
+
+    /// The downloaded file that's playing.
+    pub fn file(&self) -> Option<&str> {
+        if let Source::File(p) = &self.source { Some(p) } else { None }
     }
 }
 
@@ -194,6 +204,8 @@ pub enum Msg {
     MyEmotes(tw::EmoteGroups),
     Sent(Result<(), String>),
     Card(User),
+    /// what a recording or clip can be saved as, by its id
+    Qualities(String, Result<Vec<download::Quality>, String>),
     /// a media key, headset button or Windows' media flyout
     Media(crate::media::Press),
 }
@@ -206,6 +218,8 @@ pub enum Act {
     Watch(Stream),
     Video(Video, Option<f64>),
     Clip(Clip),
+    /// a downloaded file; true: from the start
+    Saved(store::Saved, bool),
     Channel(String),
     Category(String),
     Search(String),
@@ -229,6 +243,8 @@ pub enum Act {
     /// sends what's in the chat box
     Send,
     ForgetWatched(String),
+    /// asks what to save of it
+    Download(Item),
 }
 
 pub struct App {
@@ -304,6 +320,12 @@ pub struct App {
     /// Windows' media controls, once the window is there (`None` after trying: unavailable)
     media: Option<crate::media::Media>,
     media_tried: bool,
+    /// being saved (and ones that failed, until they're removed)
+    pub downloads: Vec<download::Job>,
+    pub dl_ask: Option<crate::downloads::Ask>,
+    /// the downloads still on the disk, and when that was looked up
+    pub saved_there: Vec<store::Saved>,
+    pub saved_checked: Option<Instant>,
 }
 
 pub fn spawn(tx: &Sender<Msg>, wake: &Wake, f: impl FnOnce() -> Msg + Send + 'static) {
@@ -382,6 +404,10 @@ impl App {
             popout: None,
             media: None,
             media_tried: false,
+            downloads: vec![],
+            dl_ask: None,
+            saved_there: vec![],
+            saved_checked: None,
         };
         auth::load();
         app.apply_theme();
@@ -394,7 +420,7 @@ impl App {
         if hwnd != 0 {
             app.player = Some(Player::new(hwnd));
         }
-        // command line: a Twitch link, a search, `--page browse|history|settings`, `--section n`
+        // command line: a Twitch link, a search, `--page browse|history|downloads|settings`, `--section n`
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -402,6 +428,7 @@ impl App {
                 "--page" => match it.next().map(String::as_str) {
                     Some("browse") => app.page = Page::Browse,
                     Some("history") => app.page = Page::History,
+                    Some("downloads") => app.page = Page::Downloads,
                     Some("settings") => app.page = Page::Settings,
                     _ => {}
                 },
@@ -658,6 +685,25 @@ impl App {
         self.start(n, 0.0);
     }
 
+    pub fn play_saved(&mut self, s: store::Saved, again: bool) {
+        let source = Source::File(s.path.clone());
+        if self.now.as_ref().is_some_and(|n| n.source == source) && self.player_error.is_none() && self.player.as_ref().is_some_and(|p| p.snapshot(|s| s.error.is_none())) {
+            // already on: just show it
+            if again {
+                self.seek(0.0);
+            }
+            if self.popout.is_some() {
+                self.pop_in();
+            }
+            self.go(Page::Watch);
+            return;
+        }
+        let user = if s.channel.login.is_empty() { User { name: s.user, ..Default::default() } } else { s.channel };
+        let mut n = App::blank(source, user);
+        (n.title, n.game, n.thumb) = (s.title, s.game, s.thumb);
+        self.start(n, if again { 0.0 } else { s.at });
+    }
+
     fn load_storyboard(&mut self) {
         let Some(n) = &self.now else { return };
         let id = match (&n.source, &n.live_vod) {
@@ -757,11 +803,17 @@ impl App {
     /// Keeps the place in a recording.
     fn save_position(&mut self) {
         let (Some(n), Some(p)) = (&self.now, &self.player) else { return };
-        let Some(v) = &n.video else { return };
         let (at, secs, loading) = p.snapshot(|s| (s.time, s.duration, s.loading));
         if n.live || loading || at < 5.0 {
             return;
         }
+        if let Some(path) = n.file() {
+            self.lib.remember_saved(path, at, secs);
+            self.lib_dirty = true;
+            self.saved_checked = None;
+            return;
+        }
+        let Some(v) = &n.video else { return };
         self.lib.remember(Watched { id: v.id.clone(), title: n.title.clone(), user: n.user.clone(), thumb: v.thumb.clone(), at, secs, when: chrono::Utc::now().timestamp() });
         self.lib_dirty = true;
     }
@@ -787,7 +839,7 @@ impl App {
                 Chat::live(&login, &id, conn, &me)
             }
             Source::Vod(v) => Chat::of_video(&login, &id, v, &me),
-            Source::Clip(_) => return,
+            Source::Clip(_) | Source::File(_) => return,
         };
         chat.reindex(&self.globals, &self.settings);
         self.chat = Some(chat);
@@ -1049,6 +1101,7 @@ impl App {
                     c.card_info = Some(u);
                 }
             }
+            Msg::Qualities(id, r) => self.got_qualities(&id, r),
             Msg::Media(p) => self.media_press(p),
         }
     }
@@ -1063,6 +1116,7 @@ impl App {
             Act::Watch(s) => self.watch(s),
             Act::Video(v, at) => self.play_video(v, at),
             Act::Clip(c) => self.play_clip(c),
+            Act::Saved(s, again) => self.play_saved(s, again),
             Act::Channel(login) => self.go(Page::Channel(Box::new(ChannelState { login, tab: ChannelTab::Home, data: Load::default(), period: Period::Week, clips: Load::default() }))),
             Act::Category(slug) => self.go(Page::Category(CategoryState { slug, clips: false, data: Load::default() })),
             Act::Search(q) => {
@@ -1185,6 +1239,7 @@ impl App {
                 let (id, reply) = (c.id.clone(), c.reply.take().map(|r| r.0));
                 spawn(&self.tx, &self.wake, move || Msg::Sent(tw::send_chat(&id, &text, reply.as_deref())));
             }
+            Act::Download(item) => self.ask_download(item),
             Act::ForgetWatched(id) => {
                 self.lib.watched.retain(|w| w.id != id);
                 self.lib_dirty = true;
@@ -1345,6 +1400,7 @@ impl App {
             self.toast("Twitch signed you out. Sign in again in Settings, Account.");
         }
         self.live_tick();
+        self.downloads_tick();
         self.chat_tick();
         if self.now.as_ref().is_some_and(|n| n.last_save.elapsed() > Duration::from_secs(5)) {
             self.save_position();
@@ -1508,6 +1564,7 @@ impl backend::App for App {
 
     fn on_exit(&mut self) {
         self.save_position();
+        self.downloads_stop();
         self.flush();
         self.player = None;
     }

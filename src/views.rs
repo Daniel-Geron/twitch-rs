@@ -3,6 +3,7 @@
 
 use crate::app::{Act, App, CategoryState, ChannelState, ChannelTab, Load, Page, SearchState};
 use crate::bidi;
+use crate::download::Item;
 use crate::store::{Animate, Deleted, ThemePref, Watched};
 use crate::theme::{self, Pal, bold, font, icon, icon_font};
 use crate::tw::{self, Category, Clip, Period, Stream, User, Video, ago, short};
@@ -77,6 +78,7 @@ impl App {
                 Page::Search(s) => self.search_page(&mut c, s, &mut acts),
                 Page::Watch => self.watch_page(&mut c, &mut acts),
                 Page::History => self.history_page(&mut c, &mut acts),
+                Page::Downloads => self.downloads_page(&mut c, &mut acts),
                 Page::Settings => self.settings_page(&mut c, &mut acts),
             }
             // top bar last, so the suggestions drop-down is above the page
@@ -87,6 +89,7 @@ impl App {
         if !matches!(self.page, Page::Watch) {
             self.miniplayer(ui, &mut acts);
         }
+        self.download_panel(ui);
         self.toasts(ui);
         for a in acts {
             self.act(a);
@@ -248,6 +251,21 @@ impl App {
                 acts.push(Act::Refresh);
             }
             icons_left = rr.left();
+            if let Some(part) = self.downloads_progress() {
+                rx -= 42.0;
+                let dr = Rect::from_center_size(pos2(rx, cy), vec2(38.0, 38.0));
+                controls.push(dr);
+                if icon_button(ui, dr, icon::DOWNLOAD, 13.0, p, &format!("Downloading: {:.0}%", part * 100.0)).clicked() {
+                    acts.push(Act::Go(Page::Downloads));
+                }
+                ui.painter().circle_stroke(dr.center(), 14.0, Stroke::new(2.0, p.line));
+                let arc = |i: usize| {
+                    let a = std::f32::consts::TAU * (part * i as f32 / 40.0 - 0.25);
+                    dr.center() + 14.0 * vec2(a.cos(), a.sin())
+                };
+                ui.painter().line((0..=40).map(arc).collect(), Stroke::new(2.0, p.accent));
+                icons_left = dr.left();
+            }
         }
         self.search_box(ui, logo.right() + 24.0, icons_left - 14.0, &mut controls, acts);
         crate::frame::set_caption(ui.ctx(), r, &controls, max_button);
@@ -373,6 +391,7 @@ impl App {
                     "home" => (icon::HOME, "Home", matches!(page, Page::Home)),
                     "browse" => (icon::GLOBE, "Browse", matches!(page, Page::Browse | Page::Category(_))),
                     "history" => (icon::HISTORY, "Continue watching", matches!(page, Page::History)),
+                    "downloads" => (icon::DOWNLOAD, "Downloads", matches!(page, Page::Downloads)),
                     _ => (icon::SETTINGS, "Settings", matches!(page, Page::Settings)),
                 };
                 let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 40.0), Sense::click_and_drag());
@@ -396,6 +415,7 @@ impl App {
                         "home" => Page::Home,
                         "browse" => Page::Browse,
                         "history" => Page::History,
+                        "downloads" => Page::Downloads,
                         _ => Page::Settings,
                     }));
                 }
@@ -675,6 +695,9 @@ impl App {
             if ui.button(format!("{}   Copy link", icon::LINK)).clicked() {
                 acts.push(Act::Copy(format!("https://www.twitch.tv/videos/{}", v.id), "Link copied"));
             }
+            if ui.button(format!("{}   Download", icon::DOWNLOAD)).clicked() {
+                acts.push(Act::Download(Item::Video(v.clone())));
+            }
         });
         if resp.clicked() {
             acts.push(Act::Video(v.clone(), None));
@@ -714,6 +737,9 @@ impl App {
             ui.set_min_width(200.0);
             if ui.button(format!("{}   Copy link", icon::LINK)).clicked() {
                 acts.push(Act::Copy(format!("https://clips.twitch.tv/{}", c.slug), "Link copied"));
+            }
+            if ui.button(format!("{}   Download", icon::DOWNLOAD)).clicked() {
+                acts.push(Act::Download(Item::Clip(c.clone())));
             }
         });
         if resp.clicked() {
@@ -1150,6 +1176,9 @@ impl App {
             line_at(ui, pos2(r.left(), pic.bottom() + 9.0), &w.title, bold(14.5), p.text, r.width());
             line_at(ui, pos2(r.left(), pic.bottom() + 30.0), &format!("{}  •  watched {}", w.user.name, ago(w.when)), font(13.0), p.dim, r.width());
             resp.context_menu(|ui| {
+                if ui.button(format!("{}   Download", icon::DOWNLOAD)).clicked() {
+                    acts.push(Act::Download(Item::Video(Video { id: w.id.clone(), user: w.user.clone(), title: w.title.clone(), secs: w.secs, ..Default::default() })));
+                }
                 if ui.button(format!("{}   Remove from the list", icon::DELETE)).clicked() {
                     acts.push(Act::ForgetWatched(w.id.clone()));
                 }
@@ -1202,6 +1231,12 @@ impl App {
                     switch(ui, p, &mut s.hwdec, "Hardware decoding", "Let the graphics card do the work. Applies to the next video.");
                     switch(ui, p, &mut s.miniplayer, "Mini player", "Keep playing in the corner when you leave the stream's page.");
                     switch(ui, p, &mut s.wheel_volume, "Wheel changes the volume", "Over the video. Off: it scrolls the page.");
+                    let usual = crate::tools::downloads_dir().display().to_string();
+                    row(ui, p, "Download folder", "Where recordings and clips are saved. Empty: your Downloads folder.", |ui| {
+                        ui.visuals_mut().extreme_bg_color = p.field;
+                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, p.line);
+                        bidi::text_edit(ui, &mut s.download_dir, font(14.0), false, "dl-dir", |t| t.desired_width(220.0).hint_text(usual));
+                    });
                 }
                 1 => {
                     switch(ui, p, &mut s.block_ads, "Block video ads", "Ads are cut out of the stream. During a break the same moments come from another copy of it; when every copy has ads, the picture waits until they end.");
@@ -1359,7 +1394,7 @@ fn plain_markdown(t: &str) -> String {
     out.replace("**", "").replace("\r\n", "\n").trim().to_string()
 }
 
-fn page(ui: &mut Ui, salt: &str, f: impl FnOnce(&mut Ui)) {
+pub fn page(ui: &mut Ui, salt: &str, f: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.add_space(28.0);

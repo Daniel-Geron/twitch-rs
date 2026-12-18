@@ -1,5 +1,5 @@
 //! Finding the helper programs: mpv plays the video, yt-dlp reads a browser's cookies (only
-//! for signing in).
+//! for signing in), ffmpeg puts downloads in an MP4. And folders.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -43,4 +43,30 @@ pub fn mpv() -> Option<&'static Path> {
 pub fn ytdlp() -> Option<&'static Path> {
     static P: OnceLock<Option<PathBuf>> = OnceLock::new();
     P.get_or_init(|| search("yt-dlp.exe", &[])).as_deref()
+}
+
+pub fn ffmpeg() -> Option<&'static Path> {
+    static P: OnceLock<Option<PathBuf>> = OnceLock::new();
+    P.get_or_init(|| search("ffmpeg.exe", &[])).as_deref()
+}
+
+pub fn downloads_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads")).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Opens Explorer with the file selected.
+pub fn show_in_folder(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let windows = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    // (quoted by hand: Explorer wants the quotes after the comma)
+    let _ = std::process::Command::new(windows.join("explorer.exe")).raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+}
+
+/// Bytes free for us on the disk a folder is on.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let d: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(d.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
 }

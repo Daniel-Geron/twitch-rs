@@ -485,22 +485,69 @@ pub fn open_vod(id: &str, quality: u32) -> Result<Opened, String> {
         return Err("That's not a video.".into());
     }
     let srv = server()?;
-    let mut got = vod_playlist(id, quality, true)?;
-    if in_pieces(&got.2) {
-        got = vod_playlist(id, quality, false)?;
-        if in_pieces(&got.2) {
-            return Err("Twitch only sends this video with ads right now. Try again in a moment.".into());
-        }
-    }
-    let (variants, v, text) = got;
+    let (variants, v, text) = whole_vod(id, &|vars| pick(vars, quality))?;
     let (list, secs) = finished(&text, &v.url);
     let n = random() >> 1;
     *VOD.lock().unwrap() = Some((n, Arc::new(list)));
     Ok(Opened { url: format!("http://127.0.0.1:{}/{}/vod-{n}.m3u8", srv.port, srv.secret), variants, playing: v.name, secs })
 }
 
-/// The qualities of a recording, the one picked, and its playlist.
-fn vod_playlist(id: &str, quality: u32, auth: bool) -> Result<(Vec<Variant>, Variant, String), String> {
+/// The qualities of a recording, for saving it.
+pub fn qualities(id: &str) -> Result<Vec<Variant>, String> {
+    vod_master(id, true)
+}
+
+/// A piece of a recording, as it's saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub url: String,
+    pub secs: f64,
+    /// the header piece of fragmented MP4 recordings
+    pub map: Option<String>,
+}
+
+/// All of a recording's pieces in one quality (by name; the best if it's not there).
+pub fn pieces(id: &str, quality: &str) -> Result<Vec<Piece>, String> {
+    let (_, v, text) = whole_vod(id, &|vars| vars.iter().find(|v| v.name == quality).or(vars.first()))?;
+    Ok(list_pieces(&finished(&text, &v.url).0))
+}
+
+fn list_pieces(list: &str) -> Vec<Piece> {
+    let (mut out, mut secs, mut map) = (vec![], 0.0, None);
+    for l in list.lines() {
+        if let Some(v) = l.strip_prefix("#EXTINF:") {
+            secs = v.split(',').next().and_then(|d| d.parse().ok()).unwrap_or(0.0);
+        } else if l.starts_with("#EXT-X-MAP:") {
+            map = attr(l, "URI").map(str::to_string);
+        } else if l.starts_with("https://") {
+            out.push(Piece { url: l.to_string(), secs, map: map.clone() });
+        }
+    }
+    out
+}
+
+type Choose<'a> = &'a dyn Fn(&[Variant]) -> Option<&Variant>;
+
+/// The qualities of a recording, the one chosen, and its playlist, without ads in between.
+fn whole_vod(id: &str, choose: Choose) -> Result<(Vec<Variant>, Variant, String), String> {
+    let mut got = vod_playlist(id, choose, true)?;
+    if in_pieces(&got.2) {
+        got = vod_playlist(id, choose, false)?;
+        if in_pieces(&got.2) {
+            return Err("Twitch only sends this video with ads right now. Try again in a moment.".into());
+        }
+    }
+    Ok(got)
+}
+
+fn vod_playlist(id: &str, choose: Choose, auth: bool) -> Result<(Vec<Variant>, Variant, String), String> {
+    let variants = vod_master(id, auth)?;
+    let v = choose(&variants).cloned().ok_or("Twitch sent no video.")?;
+    let list = tw::get_text(&v.url)?;
+    Ok((variants, v, list))
+}
+
+fn vod_master(id: &str, auth: bool) -> Result<Vec<Variant>, String> {
     let (token, sig) = tw::vod_token(id, auth)?;
     let url = format!("https://usher.ttvnw.net/vod/{id}.m3u8?allow_source=true&allow_audio_only=true&player_backend=mediaplayer&playlist_include_framerate=true&supported_codecs=av1,h265,h264&sig={}&token={}", tw::enc(&sig), tw::enc(&token));
     let text = tw::get_text(&url).map_err(|e| match e.as_str() {
@@ -508,10 +555,7 @@ fn vod_playlist(id: &str, quality: u32, auth: bool) -> Result<(Vec<Variant>, Var
         "HTTP 404" => "This video is gone.".into(),
         _ => e,
     })?;
-    let variants = parse_master(&text);
-    let v = pick(&variants, quality).cloned().ok_or("Twitch sent no video.")?;
-    let list = tw::get_text(&v.url)?;
-    Ok((variants, v, list))
+    Ok(parse_master(&text))
 }
 
 /// Whether Twitch hands the recording out half a minute at a time, to put ads in between,
