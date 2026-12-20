@@ -62,6 +62,8 @@ pub struct Settings {
     pub hwdec: bool,
     pub volume: f64,
     pub wheel_volume: bool,
+    /// how fast recordings and downloads play
+    pub speed: f64,
     pub miniplayer: bool,
     pub theater: bool,
     pub popout_rect: Option<[i32; 4]>,
@@ -121,6 +123,7 @@ impl Default for Settings {
             hwdec: true,
             volume: 70.0,
             wheel_volume: false,
+            speed: 1.0,
             miniplayer: true,
             theater: false,
             popout_rect: None,

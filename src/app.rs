@@ -145,6 +145,11 @@ pub struct Now {
 }
 
 impl Now {
+    /// Recordings and downloads play at the speed picked last.
+    pub fn keeps_speed(&self) -> bool {
+        !self.live && matches!(self.source, Source::Vod(_) | Source::File(_))
+    }
+
     /// Watching a live stream behind its live edge.
     pub fn behind(&self) -> bool {
         self.live && matches!(self.source, Source::Vod(_))
@@ -208,6 +213,18 @@ pub enum Msg {
     Qualities(String, Result<Vec<download::Quality>, String>),
     /// a media key, headset button or Windows' media flyout
     Media(crate::media::Press),
+    /// the folder picked for downloads (`None`: changed their mind)
+    Folder(Option<std::path::PathBuf>),
+    /// a download went to the Recycle Bin (false: they said no)
+    Deleted(String, Result<bool, ()>),
+}
+
+/// What the Undo button on a message takes back.
+pub enum Undo {
+    Channel(String),
+    Category(String),
+    Unfollow(User),
+    Watched(Watched),
 }
 
 pub enum Act {
@@ -245,6 +262,11 @@ pub enum Act {
     ForgetWatched(String),
     /// asks what to save of it
     Download(Item),
+    /// puts a downloaded file in the Recycle Bin
+    DeleteSaved(String),
+    PickFolder,
+    Undo,
+    Shortcuts,
 }
 
 pub struct App {
@@ -289,6 +311,13 @@ pub struct App {
     pub status: LiveStatus,
     pub fullscreen: bool,
     pub toast: Option<(String, Instant)>,
+    pub undo: Option<Undo>,
+    /// the sidebar slid over the page, where it has no place of its own
+    pub drawer: bool,
+    /// (it has one on this page)
+    pub can_side: bool,
+    /// the list of keys is open
+    pub shortcuts: bool,
     pub mouse_moved: Instant,
     pub last_mouse: egui::Pos2,
     pub on_top: bool,
@@ -383,6 +412,10 @@ impl App {
             status: LiveStatus::default(),
             fullscreen: false,
             toast: None,
+            undo: None,
+            drawer: false,
+            can_side: true,
+            shortcuts: false,
             mouse_moved: Instant::now(),
             last_mouse: egui::Pos2::ZERO,
             on_top: false,
@@ -449,7 +482,14 @@ impl App {
 
     pub fn toast(&mut self, s: impl Into<String>) {
         self.toast = Some((s.into(), Instant::now()));
-        self.ctx.request_repaint_after(Duration::from_millis(3100));
+        self.undo = None;
+        self.ctx.request_repaint();
+    }
+
+    /// The same, with a button that takes it back.
+    fn toast_undo(&mut self, s: impl Into<String>, undo: Undo) {
+        self.toast(s);
+        self.undo = Some(undo);
     }
 
     pub fn set_on_top(&mut self, on: bool) {
@@ -598,6 +638,8 @@ impl App {
             low_latency: self.settings.low_latency,
             block_ads: self.settings.block_ads,
             compressor: self.settings.compressor,
+            // (a live stream you rewind isn't a recording you sit down for)
+            speed: if self.now.as_ref().is_some_and(Now::keeps_speed) { self.settings.speed } else { 1.0 },
             screenshot_dir: dir,
         }
     }
@@ -774,6 +816,16 @@ impl App {
         self.settings_dirty = true;
     }
 
+    pub fn set_volume(&mut self, v: f64) {
+        let v = v.clamp(0.0, 100.0).round();
+        if let Some(p) = &self.player {
+            p.set("volume", json!(v));
+            p.set("mute", json!(false));
+        }
+        self.settings.volume = v;
+        self.settings_dirty = true;
+    }
+
     pub fn screenshot(&mut self) {
         let dir = self.options().screenshot_dir;
         let _ = std::fs::create_dir_all(&dir);
@@ -897,7 +949,7 @@ impl App {
             spawn(&tx, &wake, move || Msg::Follows(tw::users(&logins)));
         }
         // (the sidebar shows popular channels until some are followed)
-        let sidebar = self.settings.sidebar_open && self.lib.follows.is_empty() && !signed_in && !matches!(self.page, Page::Watch);
+        let sidebar = (self.drawer || self.settings.sidebar_open && !matches!(self.page, Page::Watch)) && self.lib.follows.is_empty() && !signed_in;
         if seen && (sidebar || matches!(self.page, Page::Home | Page::Browse)) && self.browse.ask(Duration::from_secs(180)) {
             spawn(&tx, &wake, || Msg::Browse(tw::browse()));
         }
@@ -980,7 +1032,10 @@ impl App {
             }
             Msg::Search(q, r) => {
                 if let Some(s) = self.pages().find_map(|p| if let Page::Search(s) = p { (s.query == q).then_some(s) } else { None }) {
-                    s.data.set(r);
+                    s.data.set(r.map(|mut f| {
+                        f.channels.sort_by_key(|(u, _, live)| search_rank(&q, u, live.is_some()));
+                        f
+                    }));
                 }
             }
             Msg::Follows(r) => {
@@ -1103,6 +1158,22 @@ impl App {
             }
             Msg::Qualities(id, r) => self.got_qualities(&id, r),
             Msg::Media(p) => self.media_press(p),
+            Msg::Folder(dir) => {
+                if let Some(d) = dir {
+                    self.settings.download_dir = d.to_string_lossy().into_owned();
+                    self.settings_dirty = true;
+                }
+            }
+            Msg::Deleted(path, r) => match r {
+                Ok(true) => {
+                    self.lib.saved.retain(|s| s.path != path);
+                    self.lib_dirty = true;
+                    self.saved_checked = None;
+                    self.toast("Moved to the Recycle Bin");
+                }
+                Ok(false) => {}
+                Err(()) => self.toast("Windows couldn't delete it. Another program may have it open."),
+            },
         }
     }
 
@@ -1168,6 +1239,9 @@ impl App {
                 }
             }
             Act::Unfollow(login) => {
+                if let Some(u) = self.lib.follows.iter().find(|u| u.login == login).cloned() {
+                    self.toast_undo(format!("Unfollowed {}", u.name), Undo::Unfollow(u));
+                }
                 self.lib.follows.retain(|u| u.login != login);
                 if let Some(l) = &mut self.local_live.data {
                     l.retain(|s| s.user.login != login);
@@ -1175,12 +1249,12 @@ impl App {
                 self.lib_dirty = true;
             }
             Act::HideChannel(login) => {
-                self.toast(format!("{login} is hidden. Undo it in Settings, uBlock Origin."));
+                self.toast_undo(format!("{login} is hidden"), Undo::Channel(login.clone()));
                 self.settings.hidden_channels.push(login);
                 self.settings_dirty = true;
             }
             Act::HideCategory(name) => {
-                self.toast(format!("{name} is hidden. Undo it in Settings, uBlock Origin."));
+                self.toast_undo(format!("{name} is hidden"), Undo::Category(name.clone()));
                 self.settings.hidden_categories.push(name);
                 self.settings_dirty = true;
             }
@@ -1240,7 +1314,47 @@ impl App {
                 spawn(&self.tx, &self.wake, move || Msg::Sent(tw::send_chat(&id, &text, reply.as_deref())));
             }
             Act::Download(item) => self.ask_download(item),
+            Act::DeleteSaved(path) => {
+                // (a file that's playing is in use)
+                if self.now.as_ref().is_some_and(|n| n.source == Source::File(path.clone())) {
+                    self.close_video();
+                }
+                let owner = backend::HWND.load(std::sync::atomic::Ordering::Relaxed);
+                spawn(&self.tx, &self.wake, move || {
+                    let r = crate::tools::recycle(std::path::Path::new(&path), owner);
+                    Msg::Deleted(path, r)
+                });
+            }
+            Act::PickFolder => {
+                let (from, owner) = (self.settings.downloads(), backend::HWND.load(std::sync::atomic::Ordering::Relaxed));
+                spawn(&self.tx, &self.wake, move || Msg::Folder(crate::tools::pick_folder(&from, owner)));
+            }
+            Act::Shortcuts => self.shortcuts = !self.shortcuts,
+            Act::Undo => {
+                self.toast = None;
+                match self.undo.take() {
+                    Some(Undo::Channel(c)) => self.settings.hidden_channels.retain(|x| *x != c),
+                    Some(Undo::Category(c)) => self.settings.hidden_categories.retain(|x| *x != c),
+                    Some(Undo::Unfollow(u)) => {
+                        if !self.lib.follows(&u.login) {
+                            self.lib.follows.push(u);
+                        }
+                        self.local_live.at = None;
+                    }
+                    Some(Undo::Watched(w)) => {
+                        if self.lib.position(&w.id).is_none() {
+                            self.lib.watched.push(w);
+                            self.lib.watched.sort_by_key(|w| std::cmp::Reverse(w.when));
+                        }
+                    }
+                    None => {}
+                }
+                (self.settings_dirty, self.lib_dirty) = (true, true);
+            }
             Act::ForgetWatched(id) => {
+                if let Some(w) = self.lib.position(&id).cloned() {
+                    self.toast_undo("Removed from the list", Undo::Watched(w));
+                }
                 self.lib.watched.retain(|w| w.id != id);
                 self.lib_dirty = true;
             }
@@ -1319,6 +1433,14 @@ impl App {
         let pressed = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
         let ctrl = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, k));
         let alt = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, k));
+        if pressed(Key::Questionmark) || pressed(Key::F1) {
+            self.shortcuts = !self.shortcuts;
+            return;
+        }
+        if (self.shortcuts || self.drawer) && pressed(Key::Escape) {
+            (self.shortcuts, self.drawer) = (false, false);
+            return;
+        }
         if alt(Key::ArrowLeft) || pressed(Key::Backspace) || ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
             self.go_back();
             return;
@@ -1508,6 +1630,18 @@ impl App {
                 }
                 Event::Close => self.close_video(),
                 Event::TogglePause => self.toggle_pause(),
+                Event::Seek(part) => {
+                    let d = self.popout_info().map_or(0.0, |i| i.duration);
+                    self.seek(part as f64 * d);
+                }
+                Event::SeekBy(dt) => self.seek_by(dt),
+                Event::Mute => {
+                    if let Some(p) = &self.player {
+                        p.toggle_mute();
+                    }
+                }
+                Event::Volume(v) => self.set_volume(v as f64 * 100.0),
+                Event::VolumeBy(d) => self.change_volume(d),
                 Event::Moved(r) => {
                     self.settings.popout_rect = Some(r);
                     self.settings_dirty = true;
@@ -1517,17 +1651,21 @@ impl App {
         if self.popout.is_none() {
             return;
         }
-        let (Some(n), Some(p)) = (&self.now, &self.player) else {
+        let Some(info) = self.popout_info() else {
             self.pop_in();
             return;
         };
-        let (paused, t, d) = p.snapshot(|s| (s.paused, s.time, s.duration));
-        let status = if n.live && !n.behind() { "LIVE".to_string() } else { format!("{} / {}", crate::watch::clock(t), crate::watch::clock(if n.live { n.uptime() } else { d })) };
-        let title = format!("{}: {}", n.user.name, n.title);
         if let Some(po) = &self.popout {
-            po.set_info(crate::popout::Info { title, paused, status });
+            po.set_info(info);
         }
     }
+}
+
+/// Where a channel goes among what a search found: the one with that name, then who's live
+/// (each in Twitch's order).
+fn search_rank(q: &str, u: &User, live: bool) -> (bool, bool) {
+    let q = q.trim().to_lowercase();
+    (u.login != q && u.name.to_lowercase() != q, !live)
 }
 
 fn update_live(n: &mut Now, s: Stream) {
@@ -1581,5 +1719,18 @@ impl backend::App for App {
         if let Some(pl) = &mut self.player {
             pl.set_overlays(parts.into_iter().map(|([x, y, w, h], px)| ([x - ox, y - oy, w, h], px)).collect());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn found_channels_by_name_then_live() {
+        let u = |l: &str| User { login: l.into(), name: l.to_uppercase(), ..Default::default() };
+        let mut v = [(u("marioa"), false), (u("mariob"), true), (u("mario"), false), (u("marioc"), true)];
+        v.sort_by_key(|(u, live)| search_rank("Mario", u, *live));
+        assert_eq!(v.iter().map(|x| x.0.login.as_str()).collect::<Vec<_>>(), ["mario", "mariob", "marioc", "marioa"]);
     }
 }

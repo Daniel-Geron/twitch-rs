@@ -14,7 +14,6 @@ use egui::{Align2, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-const OK: egui::Color32 = crate::theme::hex(0x2ba640);
 const BAD: egui::Color32 = crate::theme::hex(0xe5484d);
 
 /// The panel: what's about to be saved.
@@ -269,9 +268,11 @@ impl App {
             if self.downloads.is_empty() && self.saved_there.is_empty() {
                 centered_note(ui, p, icon::DOWNLOAD, "Nothing downloaded yet", "Right-click a broadcast or a clip, or use the download button under the one you're watching.");
             }
-            for s in &self.saved_there {
-                saved_row(ui, w, s, p, acts);
+            let list = std::mem::take(&mut self.saved_there);
+            for s in &list {
+                self.saved_row(ui, w, s, acts);
             }
+            self.saved_there = list;
         });
     }
 }
@@ -316,41 +317,70 @@ fn job_row(ui: &mut Ui, w: f32, j: &Job, p: Pal) -> bool {
     pressed
 }
 
-fn saved_row(ui: &mut Ui, w: f32, s: &Saved, p: Pal, acts: &mut Vec<Act>) {
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 54.0), Sense::click());
-    if !ui.is_rect_visible(r) {
-        return;
-    }
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 10.0, p.hover);
-    }
-    let path = std::path::Path::new(&s.path);
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_uppercase();
-    ui.painter().text(pos2(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, if ext == "M4A" { icon::AUDIO } else { icon::PLAY }, icon_font(17.0), p.dim);
-    line_at(ui, pos2(r.left() + 50.0, r.top() + 8.0), &s.title, bold(14.5), p.text, r.width() - 120.0);
-    let mut facts = [s.user.as_str(), &ext, &download::size(s.size), &crate::tw::ago(s.when)].join("  •  ");
-    if s.at > 0.0 {
-        facts.push_str(&format!("  •  at {} of {}", clock(s.at), clock(s.secs)));
-    }
-    line_at(ui, pos2(r.left() + 50.0, r.top() + 29.0), &facts, font(13.0), p.dim, r.width() - 120.0);
-    ui.painter().text(pos2(r.right() - 64.0, r.center().y), Align2::CENTER_CENTER, icon::CHECK, icon_font(13.0), OK);
-    let fr = Rect::from_center_size(pos2(r.right() - 28.0, r.center().y), vec2(36.0, 36.0));
-    if icon_button(ui, fr, icon::FOLDER, 15.0, p, "Show in folder").clicked() {
-        tools::show_in_folder(path);
-    } else if resp.clicked() {
-        acts.push(Act::Saved(s.clone(), false));
-    }
-    resp.context_menu(|ui| {
-        ui.set_min_width(210.0);
-        if s.at > 0.0 && ui.button(format!("{}   From the start", icon::REWIND)).clicked() {
-            acts.push(Act::Saved(s.clone(), true));
+impl App {
+    fn saved_row(&mut self, ui: &mut Ui, w: f32, s: &Saved, acts: &mut Vec<Act>) {
+        let p = self.pal;
+        let (r, resp) = ui.allocate_exact_size(vec2(w, 76.0), Sense::click());
+        if !ui.is_rect_visible(r) {
+            return;
         }
-        if ui.button(format!("{}   Open in another player", icon::POPOUT)).clicked() {
-            let _ = open::that_detached(path);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if ui.rect_contains_pointer(r) {
+            ui.painter().rect_filled(r, 10.0, p.hover);
         }
-        if ui.button(format!("{}   Show in folder", icon::FOLDER)).clicked() {
+        let path = std::path::Path::new(&s.path);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_uppercase();
+        let sound = ext == "M4A";
+        // its picture; what it is, when there's none
+        let pic = Rect::from_min_size(r.min + vec2(8.0, 6.5), vec2(112.0, 63.0));
+        let there = !s.thumb.is_empty() && self.images.get(&s.thumb, 440).is_some();
+        if there {
+            self.picture(ui, pic, &s.thumb, 440, 8);
+        } else {
+            ui.painter().rect_filled(pic, 8.0, p.surface);
+        }
+        if !there || sound {
+            let c = if there { egui::Color32::WHITE } else { p.dim };
+            if there {
+                ui.painter().rect_filled(pic, 8.0, egui::Color32::from_black_alpha(120));
+            }
+            ui.painter().text(pic.center(), Align2::CENTER_CENTER, if sound { icon::AUDIO } else { icon::PLAY }, icon_font(19.0), c);
+        }
+        if s.at > 0.0 && s.secs > 0.0 {
+            let bar = Rect::from_min_max(pos2(pic.left() + 6.0, pic.bottom() - 8.0), pos2(pic.right() - 6.0, pic.bottom() - 5.0));
+            ui.painter().rect_filled(bar, 1.5, egui::Color32::from_white_alpha(110));
+            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (s.at / s.secs).clamp(0.0, 1.0) as f32, 3.0)), 1.5, p.accent);
+        }
+        let x = pic.right() + 14.0;
+        let tw = r.right() - 96.0 - x;
+        line_at(ui, pos2(x, r.top() + 17.0), &s.title, bold(14.5), p.text, tw);
+        let mut facts = [s.user.as_str(), &ext, &download::size(s.size), &crate::tw::ago(s.when)].join("  •  ");
+        if s.at > 0.0 {
+            facts.push_str(&format!("  •  at {} of {}", clock(s.at), clock(s.secs)));
+        }
+        line_at(ui, pos2(x, r.top() + 39.0), &facts, font(13.0), p.dim, tw);
+        let b = |x: f32| Rect::from_center_size(pos2(r.right() - x, r.center().y), vec2(36.0, 36.0));
+        if icon_button(ui, b(28.0), icon::DELETE, 15.0, p, "Move to the Recycle Bin").clicked() {
+            acts.push(Act::DeleteSaved(s.path.clone()));
+        } else if icon_button(ui, b(68.0), icon::FOLDER, 15.0, p, "Show in folder").clicked() {
             tools::show_in_folder(path);
+        } else if resp.clicked() {
+            acts.push(Act::Saved(s.clone(), false));
         }
-    });
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.context_menu(|ui| {
+            ui.set_min_width(210.0);
+            if s.at > 0.0 && ui.button(format!("{}   From the start", icon::REWIND)).clicked() {
+                acts.push(Act::Saved(s.clone(), true));
+            }
+            if ui.button(format!("{}   Open in another player", icon::POPOUT)).clicked() {
+                let _ = open::that_detached(path);
+            }
+            if ui.button(format!("{}   Show in folder", icon::FOLDER)).clicked() {
+                tools::show_in_folder(path);
+            }
+            if ui.button(format!("{}   Move to the Recycle Bin", icon::DELETE)).clicked() {
+                acts.push(Act::DeleteSaved(s.path.clone()));
+            }
+        });
+    }
 }

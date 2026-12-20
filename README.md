@@ -55,12 +55,12 @@
 | **BetterTTV** | Global, channel and shared emotes with modifiers, Tab and `:` completion, deleted messages kept, split chat, highlighted and blocked words, hidden bots, anonymous chat. |
 | **FrankerFaceZ** | Emotes with effects, badges, readable name colors, audio compressor, stream uptime and delay, first messages marked, chat text and emote sizes. |
 
-7TV emotes are there too: **Settings → FrankerFaceZ**.
+7TV emotes are there too: **Settings → Emotes**.
 
 ### Player
 
 - Rewind while live, with chat following along, and **Go live** to return
-- Pop-out player that stays on top, and a mini player while you browse
+- Pop-out player that stays on top, with its own seek bar and volume, and a mini player while you browse
 - Full screen with see-through controls, and chat beside the video
 - Videos and clips, with chat replay and resume where you left off
 - Download videos and clips (the quality you pick, audio only, or just a part) and play them in the app, offline too
@@ -91,6 +91,7 @@ Watching and reading chat need no account, and the heart on a channel follows it
 | Alt+←, Backspace, mouse back button | back |
 | F5 | refresh |
 | Ctrl+, | settings |
+| ? or F1 | all shortcuts |
 
 ## Limits
 

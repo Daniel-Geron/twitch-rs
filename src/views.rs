@@ -13,6 +13,40 @@ use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, U
 pub const TOP_H: f32 = 56.0;
 const SIDE_W: f32 = 236.0;
 const LIVE: Color32 = theme::hex(0xe5243b);
+/// The settings section about ads.
+pub const ADS: usize = 3;
+const HAND: egui::CursorIcon = egui::CursorIcon::PointingHand;
+
+/// Every key, for the list that `?` opens.
+const SHORTCUTS: [(&str, &[(&str, &str)]); 2] = [
+    (
+        "Player",
+        &[
+            ("Space or K", "Play / pause"),
+            ("← / →", "Back / forward 10 s"),
+            ("J / L", "Back / forward 30 s"),
+            ("↑ / ↓", "Volume"),
+            ("M", "Mute"),
+            ("F", "Full screen"),
+            ("T", "Theater mode"),
+            ("C", "Show / hide chat"),
+            ("I", "Mini player"),
+            ("P", "Pop-out player"),
+        ],
+    ),
+    (
+        "App",
+        &[
+            ("/ or Ctrl+L", "Search"),
+            ("Alt+← / Alt+→", "Back / forward a page"),
+            ("Backspace", "Back"),
+            ("F5", "Refresh"),
+            ("Ctrl+,", "Settings"),
+            ("Esc", "Close what's open"),
+            ("? or F1", "This list"),
+        ],
+    ),
+];
 
 impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
@@ -37,9 +71,11 @@ impl App {
             self.watch_fullscreen(ui, full, &mut acts);
         } else {
             let top = Rect::from_min_size(full.min, vec2(full.width(), TOP_H));
-            // the menu button slides the sidebar in and out (pages without it switch at once)
+            // the menu button slides the sidebar in and out (where it has no room it comes over the page)
             let open = ui.ctx().animate_bool_with_time_and_easing(Id::new("sidebar-open"), self.settings.sidebar_open, 0.22, egui::emath::easing::cubic_out);
             let can_side = full.width() >= 900.0 && !matches!(page, Page::Watch);
+            self.can_side = can_side;
+            self.drawer &= !can_side;
             let side_w = if can_side { SIDE_W * open } else { 0.0 };
             let side = Rect::from_min_size(pos2(full.left(), top.bottom()), vec2(side_w, full.height() - TOP_H));
             let main = Rect::from_min_max(pos2(side.right(), top.bottom()), full.max);
@@ -83,14 +119,16 @@ impl App {
             }
             // top bar last, so the suggestions drop-down is above the page
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(top).id_salt("top"));
-            self.topbar(&mut c, &page, &mut acts);
+            self.topbar(&mut c, &mut acts);
+            self.side_drawer(ui, full, &page, &mut acts);
         }
         self.page = page;
         if !matches!(self.page, Page::Watch) {
             self.miniplayer(ui, &mut acts);
         }
         self.download_panel(ui);
-        self.toasts(ui);
+        self.shortcuts_panel(ui, full);
+        self.toasts(ui, &mut acts);
         for a in acts {
             self.act(a);
         }
@@ -99,13 +137,76 @@ impl App {
 
     // ------------------------------------------------------------------ frame
 
+    /// The sidebar over the page, where there's no room for it beside: in a narrow window, and
+    /// next to a video.
+    fn side_drawer(&mut self, ui: &mut Ui, full: Rect, page: &Page, acts: &mut Vec<Act>) {
+        let k = ui.ctx().animate_bool_with_time_and_easing(Id::new("drawer-in"), self.drawer, 0.2, egui::emath::easing::cubic_out);
+        if k <= 0.0 {
+            return;
+        }
+        let body = Rect::from_min_max(pos2(full.left(), full.top() + TOP_H), full.max);
+        if self.drawer && shade(ui, "drawer-shade", body) {
+            self.drawer = false;
+        }
+        let at = body.min - vec2(SIDE_W * (1.0 - k), 0.0);
+        egui::Area::new(Id::new("drawer")).order(egui::Order::Foreground).constrain(false).fade_in(false).fixed_pos(at).show(ui.ctx(), |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(SIDE_W, body.height()), Sense::hover());
+            ui.painter().rect_filled(r, 0.0, self.pal.surface2);
+            ui.painter().vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, self.pal.line));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt("side"));
+            c.set_clip_rect(r);
+            let before = acts.len();
+            self.sidebar(&mut c, page, acts);
+            if acts.len() > before {
+                self.drawer = false;
+            }
+        });
+    }
+
+    /// Every key there is.
+    fn shortcuts_panel(&mut self, ui: &mut Ui, full: Rect) {
+        if !self.shortcuts {
+            return;
+        }
+        let p = self.pal;
+        let k = appear(ui, Id::new("keys-in"), 0.16);
+        let mut close = shade(ui, "keys-shade", full);
+        const COL: f32 = 270.0;
+        const W: f32 = COL * 2.0 + 30.0;
+        egui::Area::new(Id::new("keys-panel")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 12.0 * (1.0 - k))).show(ui.ctx(), |ui| {
+            ui.multiply_opacity(k);
+            egui::Frame::new().fill(p.surface2).stroke(Stroke::new(1.0, p.line)).corner_radius(14).inner_margin(20).show(ui, |ui| {
+                ui.set_width(W);
+                let (hr, _) = ui.allocate_exact_size(vec2(W, 28.0), Sense::hover());
+                ui.painter().text(hr.left_center(), Align2::LEFT_CENTER, "Keyboard shortcuts", bold(19.0), p.text);
+                close |= icon_button(ui, Rect::from_center_size(hr.right_center() - vec2(12.0, 0.0), vec2(30.0, 30.0)), icon::CLOSE, 11.0, p, "").clicked();
+                ui.add_space(10.0);
+                let rows = SHORTCUTS.iter().map(|s| s.1.len()).max().unwrap_or(0);
+                let (r, _) = ui.allocate_exact_size(vec2(W, 28.0 + rows as f32 * 29.0), Sense::hover());
+                for (i, (name, keys)) in SHORTCUTS.iter().enumerate() {
+                    let x = r.left() + i as f32 * (COL + 30.0);
+                    ui.painter().text(pos2(x, r.top() + 10.0), Align2::LEFT_CENTER, *name, bold(14.0), p.dim);
+                    for (j, (key, what)) in keys.iter().enumerate() {
+                        let y = r.top() + 28.0 + 29.0 * j as f32 + 14.0;
+                        let g = ui.painter().layout_no_wrap(key.to_string(), bold(13.0), p.text);
+                        let kr = Rect::from_min_size(pos2(x, y - 11.5), vec2(g.size().x + 14.0, 23.0));
+                        ui.painter().rect_filled(kr, 6.0, p.surface);
+                        ui.painter().galley(pos2(kr.left() + 7.0, y - g.size().y / 2.0), g, p.text);
+                        ui.painter().text(pos2(x + 128.0, y), Align2::LEFT_CENTER, *what, font(14.0), p.text);
+                    }
+                }
+            });
+        });
+        self.shortcuts = !close;
+    }
+
     /// The color the page is tinted with: the playing video's, else the app's violet.
     fn page_tint(&mut self) -> Color32 {
         let thumb = self.now.as_ref().filter(|_| self.settings.ambient).map(|n| fresh(&n.thumb));
         thumb.and_then(|t| self.images.glow(&t)).map(|g| g.tint).unwrap_or(self.pal.accent)
     }
 
-    fn topbar(&mut self, ui: &mut Ui, page: &Page, acts: &mut Vec<Act>) {
+    fn topbar(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         // also the window's title bar: no fill (the backdrop shows through), empty parts drag
         // the window, and the window buttons sit on the right
         let r = ui.max_rect();
@@ -118,13 +219,12 @@ impl App {
         let mr = Rect::from_center_size(pos2(x + 18.0, cy), vec2(38.0, 38.0));
         controls.push(mr);
         if icon_button(ui, mr, icon::LIST, 17.0, p, "Menu").clicked() {
-            if matches!(page, Page::Watch) {
-                acts.push(Act::Go(Page::Home));
-                self.settings.sidebar_open = true;
-            } else {
+            if self.can_side {
                 self.settings.sidebar_open = !self.settings.sidebar_open;
+                self.settings_dirty = true;
+            } else {
+                self.drawer = !self.drawer;
             }
-            self.settings_dirty = true;
         }
         x += 44.0;
         let can_back = !self.back.is_empty();
@@ -350,6 +450,7 @@ impl App {
                 ui.set_width(sbox.width());
                 for (user, text) in rows {
                     let (rr, resp) = ui.allocate_exact_size(vec2(sbox.width(), 36.0), Sense::click());
+                let resp = resp.on_hover_cursor(HAND);
                     if resp.hovered() {
                         ui.painter().rect_filled(rr, 0.0, p.hover);
                     }
@@ -481,6 +582,7 @@ impl App {
         }
         for s in shown {
             let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 46.0), Sense::click());
+                let resp = resp.on_hover_cursor(HAND);
             let row = rr.shrink2(vec2(12.0, 0.0));
             let h = hover_fade(ui, resp.id, resp.hovered());
             ui.painter().rect_filled(row, 10.0, p.hover.gamma_multiply(h));
@@ -507,6 +609,7 @@ impl App {
             heading(ui, "Offline");
             for u in offline {
                 let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 36.0), Sense::click());
+                let resp = resp.on_hover_cursor(HAND);
                 if !ui.is_rect_visible(rr) {
                     continue;
                 }
@@ -522,11 +625,14 @@ impl App {
         }
     }
 
-    fn toasts(&mut self, ui: &mut Ui) {
+    fn toasts(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let Some((msg, at)) = &self.toast else { return };
+        let undo = self.undo.is_some();
+        // (time to read it and reach the button)
+        let life = if undo { 7.0 } else { 3.5 };
         let age = at.elapsed().as_secs_f32();
-        if age > 3.5 {
-            self.toast = None;
+        if age > life {
+            (self.toast, self.undo) = (None, None);
             return;
         }
         // rises in, fades out at the end
@@ -534,13 +640,26 @@ impl App {
         let screen = ui.ctx().content_rect();
         let p = self.pal;
         let rise = appear(ui, Id::new("toast").with(&msg), 0.22);
-        let out = ((3.5 - age) / 0.3).clamp(0.0, 1.0);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if age > 3.1 { 16 } else { 100 }));
-        egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::LEFT_BOTTOM, vec2(20.0, -20.0 + 16.0 * (1.0 - rise))).interactable(false).show(ui.ctx(), |ui| {
+        let out = ((life - age) / 0.3).clamp(0.0, 1.0);
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32((life - 0.3 - age).max(0.016)));
+        egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::LEFT_BOTTOM, vec2(20.0, -20.0 + 16.0 * (1.0 - rise))).interactable(undo).show(ui.ctx(), |ui| {
             ui.multiply_opacity(rise * out);
             egui::Frame::new().fill(p.chip_on).corner_radius(8).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
                 ui.set_max_width((screen.width() - 40.0).min(520.0));
-                ui.label(egui::RichText::new(msg).color(p.chip_on_text).font(font(14.0)));
+                let text = egui::RichText::new(msg).color(p.chip_on_text).font(font(14.0));
+                if !undo {
+                    ui.label(text);
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(text).selectable(false));
+                    ui.add_space(10.0);
+                    let link = theme::pal(!p.dark).link;
+                    let b = ui.add(egui::Label::new(egui::RichText::new("Undo").color(link).font(bold(14.0))).selectable(false).sense(Sense::click()));
+                    if b.on_hover_cursor(HAND).clicked() {
+                        acts.push(Act::Undo);
+                    }
+                });
             });
         });
     }
@@ -617,7 +736,7 @@ impl App {
     fn caption(&mut self, ui: &mut Ui, r: Rect, title: &str, u: &User, last: &str, link: bool) -> (bool, bool) {
         let p = self.pal;
         let ar = Rect::from_min_size(r.min + vec2(0.0, 2.0), vec2(38.0, 38.0));
-        let who = ui.interact(ar, ui.id().with(("av", &u.login, r.min.x as i32, r.min.y as i32)), Sense::click());
+        let who = ui.interact(ar, ui.id().with(("av", &u.login, r.min.x as i32, r.min.y as i32)), Sense::click()).on_hover_cursor(HAND);
         let x = if u.login.is_empty() && u.name.is_empty() {
             r.left()
         } else {
@@ -631,17 +750,17 @@ impl App {
         ui.painter().galley(pos2(gx, r.top()), g, p.text);
         let y = r.top() + h.max(19.0) + 2.0;
         let nr = line_at(ui, pos2(x, y), &u.name, font(13.0), p.dim, w);
-        let name = ui.interact(nr, ui.id().with(("nm", &u.login, r.min.x as i32, r.min.y as i32)), Sense::click());
+        let name = ui.interact(nr, ui.id().with(("nm", &u.login, r.min.x as i32, r.min.y as i32)), Sense::click()).on_hover_cursor(HAND);
         if name.hovered() {
             ui.painter().hline(nr.x_range(), nr.bottom() - 1.0, Stroke::new(1.0, p.dim));
         }
         let lr = line_at(ui, pos2(x, y + 18.0), last, font(13.0), if link { p.link } else { p.dim }, w);
-        let more = link && ui.interact(lr, ui.id().with(("lt", &u.login, r.min.x as i32, r.min.y as i32)), Sense::click()).clicked();
+        let more = link && ui.interact(lr, ui.id().with(("lt", &u.login, r.min.x as i32, r.min.y as i32)), Sense::click()).on_hover_cursor(HAND).clicked();
         (who.clicked() || name.clicked(), more)
     }
 
     pub fn stream_card(&mut self, ui: &mut Ui, r: Rect, s: &Stream, acts: &mut Vec<Act>) {
-        let resp = ui.interact(r, ui.id().with(("live", &s.user.login)), Sense::click());
+        let resp = ui.interact(r, ui.id().with(("live", &s.user.login)), Sense::click()).on_hover_cursor(HAND);
         let pic = Rect::from_min_size(r.min, vec2(r.width(), r.width() * 9.0 / 16.0));
         let h = hover_fade(ui, resp.id, resp.hovered());
         self.picture(ui, pic, &fresh(&s.thumb), 440, 12);
@@ -668,7 +787,7 @@ impl App {
     }
 
     pub fn video_card(&mut self, ui: &mut Ui, r: Rect, v: &Video, acts: &mut Vec<Act>) {
-        let resp = ui.interact(r, ui.id().with(("vod", &v.id)), Sense::click());
+        let resp = ui.interact(r, ui.id().with(("vod", &v.id)), Sense::click()).on_hover_cursor(HAND);
         let pic = Rect::from_min_size(r.min, vec2(r.width(), r.width() * 9.0 / 16.0));
         let h = hover_fade(ui, resp.id, resp.hovered());
         self.picture(ui, pic, &v.thumb, 440, 12);
@@ -711,7 +830,7 @@ impl App {
         let h = g.size().y;
         ui.painter().galley(pos2(bidi::draw_x(&g, r.left(), r.left() + g.size().x), r.top()), g, p.text);
         let nr = line_at(ui, pos2(r.left(), r.top() + h + 2.0), &u.name, font(13.0), p.dim, r.width());
-        let name = ui.interact(nr, ui.id().with(("pn", &u.login, r.min.x as i32, r.min.y as i32)), Sense::click());
+        let name = ui.interact(nr, ui.id().with(("pn", &u.login, r.min.x as i32, r.min.y as i32)), Sense::click()).on_hover_cursor(HAND);
         if name.hovered() {
             ui.painter().hline(nr.x_range(), nr.bottom() - 1.0, Stroke::new(1.0, p.dim));
         }
@@ -722,7 +841,7 @@ impl App {
     }
 
     pub fn clip_card(&mut self, ui: &mut Ui, r: Rect, c: &Clip, acts: &mut Vec<Act>) {
-        let resp = ui.interact(r, ui.id().with(("clip", &c.slug)), Sense::click());
+        let resp = ui.interact(r, ui.id().with(("clip", &c.slug)), Sense::click()).on_hover_cursor(HAND);
         let pic = Rect::from_min_size(r.min, vec2(r.width(), r.width() * 9.0 / 16.0));
         let h = hover_fade(ui, resp.id, resp.hovered());
         self.picture(ui, pic, &c.thumb, 440, 12);
@@ -749,7 +868,7 @@ impl App {
 
     fn category_card(&mut self, ui: &mut Ui, r: Rect, c: &Category, acts: &mut Vec<Act>) {
         let p = self.pal;
-        let resp = ui.interact(r, ui.id().with(("cat", &c.slug)), Sense::click());
+        let resp = ui.interact(r, ui.id().with(("cat", &c.slug)), Sense::click()).on_hover_cursor(HAND);
         let pic = Rect::from_min_size(r.min, vec2(r.width(), r.width() * 4.0 / 3.0));
         let h = hover_fade(ui, resp.id, resp.hovered());
         self.picture(ui, pic, &c.art, 188, 10);
@@ -940,6 +1059,7 @@ impl App {
             title(ui, p, "Channels");
             for (u, followers, live) in &found.channels {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::click());
+                let resp = resp.on_hover_cursor(HAND);
                 if !ui.is_rect_visible(r) {
                     continue;
                 }
@@ -966,7 +1086,7 @@ impl App {
                         line_at(ui, pos2(x, r.top() + 36.0), &format!("Offline  •  {} followers", short(*followers)), font(13.0), p.dim, w);
                     }
                 }
-                self.follow_button(ui, Rect::from_center_size(pos2(r.right() - 56.0, r.center().y), vec2(106.0, 34.0)), u, acts);
+                self.follow_button(ui, Rect::from_center_size(pos2(r.right() - 56.0, r.center().y), vec2(106.0, 34.0)), u, true, acts);
                 if resp.clicked() {
                     acts.push(match live {
                         Some(l) => Act::Watch(l.clone()),
@@ -979,14 +1099,15 @@ impl App {
 
     /// Follows in this app; channels followed on Twitch say so (Twitch only lets its own site
     /// change those).
-    pub fn follow_button(&mut self, ui: &mut Ui, r: Rect, u: &User, acts: &mut Vec<Act>) {
+    /// `quiet`: one of many in a list, so not in the accent color.
+    pub fn follow_button(&mut self, ui: &mut Ui, r: Rect, u: &User, quiet: bool, acts: &mut Vec<Act>) {
         let p = self.pal;
         let on_twitch = self.account_follows(&u.login);
         let here = self.lib.follows(&u.login);
         let resp = ui.interact(r, ui.id().with(("follow", &u.login, r.min.y as i32)), Sense::click());
         let h = hover_fade(ui, resp.id, resp.hovered());
         let on = on_twitch || here;
-        let (bg, fg) = if on { (lerp_color(p.surface, p.line, h), p.text) } else { (lerp_color(p.accent, Color32::WHITE, 0.12 * h), Color32::WHITE) };
+        let (bg, fg) = if on || quiet { (lerp_color(p.surface, p.line, h), p.text) } else { (lerp_color(p.accent, Color32::WHITE, 0.12 * h), Color32::WHITE) };
         ui.painter().rect_filled(r, r.height() / 2.0, bg);
         let label = if on { "Following" } else { "Follow" };
         let w = text_w(ui, label, bold(13.5)) + 20.0;
@@ -1034,7 +1155,7 @@ impl App {
                 None => "Offline".into(),
             };
             line_at(ui, pos2(x, r.top() + 52.0), &format!("{} followers  •  {state}", short(c.followers)), font(14.0), p.dim, r.right() - x - 130.0);
-            self.follow_button(ui, Rect::from_center_size(pos2(r.right() - 58.0, r.center().y), vec2(112.0, 36.0)), &c.user, acts);
+            self.follow_button(ui, Rect::from_center_size(pos2(r.right() - 58.0, r.center().y), vec2(112.0, 36.0)), &c.user, false, acts);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 for (t, label) in [(ChannelTab::Home, "Home"), (ChannelTab::Videos, "Videos"), (ChannelTab::Clips, "Clips"), (ChannelTab::About, "About")] {
@@ -1163,7 +1284,7 @@ impl App {
         let p = self.pal;
         grid(ui, list.len(), 280.0, |w| w * 9.0 / 16.0 + 74.0, |ui, r, i| {
             let w = &list[i];
-            let resp = ui.interact(r, ui.id().with(("seen", &w.id)), Sense::click());
+            let resp = ui.interact(r, ui.id().with(("seen", &w.id)), Sense::click()).on_hover_cursor(HAND);
             let pic = Rect::from_min_size(r.min, vec2(r.width(), r.width() * 9.0 / 16.0));
             let h = hover_fade(ui, resp.id, resp.hovered());
             self.picture(ui, pic, &w.thumb, 440, 12);
@@ -1178,6 +1299,9 @@ impl App {
             resp.context_menu(|ui| {
                 if ui.button(format!("{}   Download", icon::DOWNLOAD)).clicked() {
                     acts.push(Act::Download(Item::Video(Video { id: w.id.clone(), user: w.user.clone(), title: w.title.clone(), secs: w.secs, ..Default::default() })));
+                }
+                if ui.button(format!("{}   Copy link", icon::LINK)).clicked() {
+                    acts.push(Act::Copy(format!("https://www.twitch.tv/videos/{}", w.id), "Link copied"));
                 }
                 if ui.button(format!("{}   Remove from the list", icon::DELETE)).clicked() {
                     acts.push(Act::ForgetWatched(w.id.clone()));
@@ -1206,11 +1330,16 @@ impl App {
     fn settings_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let p = self.pal;
         let before = self.settings.clone();
-        const SECTIONS: [(&str, &str); 6] = [(icon::PLAY, "Player"), (icon::SHIELD, "uBlock Origin"), (icon::CHAT, "BetterTTV"), (icon::EMOJI, "FrankerFaceZ"), (icon::THEATER, "Look"), (icon::PEOPLE, "Account")];
+        const SECTIONS: [&str; 6] = ["Player", "Chat", "Emotes", "Ads and hiding", "Look", "Account"];
         page(ui, &format!("settings{}", self.settings_section), |ui| {
-            title(ui, p, "Settings");
+            let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+            ui.painter().text(hr.left_center(), Align2::LEFT_CENTER, "Settings", bold(20.0), p.text);
+            if pill(ui, Rect::from_min_size(pos2(hr.right() - 176.0, hr.top() + 1.0), vec2(176.0, 36.0)), "Keyboard shortcuts", false, p).on_hover_text("?").clicked() {
+                acts.push(Act::Shortcuts);
+            }
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                for (i, (_, label)) in SECTIONS.iter().enumerate() {
+                for (i, label) in SECTIONS.iter().enumerate() {
                     if chip(ui, label, self.settings_section == i, p).clicked() {
                         self.settings_section = i;
                     }
@@ -1229,31 +1358,35 @@ impl App {
                     });
                     switch(ui, p, &mut s.low_latency, "Low latency", "Stay as close to the broadcast as Twitch allows. Turn it off if the stream stutters.");
                     switch(ui, p, &mut s.hwdec, "Hardware decoding", "Let the graphics card do the work. Applies to the next video.");
+                    switch(ui, p, &mut s.compressor, "Audio compressor", "Evens out loud and quiet. Also a button on the player.");
                     switch(ui, p, &mut s.miniplayer, "Mini player", "Keep playing in the corner when you leave the stream's page.");
                     switch(ui, p, &mut s.wheel_volume, "Wheel changes the volume", "Over the video. Off: it scrolls the page.");
-                    let usual = crate::tools::downloads_dir().display().to_string();
-                    row(ui, p, "Download folder", "Where recordings and clips are saved. Empty: your Downloads folder.", |ui| {
-                        ui.visuals_mut().extreme_bg_color = p.field;
-                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, p.line);
-                        bidi::text_edit(ui, &mut s.download_dir, font(14.0), false, "dl-dir", |t| t.desired_width(220.0).hint_text(usual));
+                    switch(ui, p, &mut s.stats, "Stream details", "Uptime and how far behind the broadcast you are.");
+                    let dir = s.downloads().display().to_string();
+                    row(ui, p, "Download folder", &dir, |ui| {
+                        if ui.button("Choose…").clicked() {
+                            acts.push(Act::PickFolder);
+                        }
+                        if !s.download_dir.is_empty() && ui.button("Reset").on_hover_text("Back to your Downloads folder").clicked() {
+                            s.download_dir.clear();
+                        }
                     });
                 }
                 1 => {
-                    switch(ui, p, &mut s.block_ads, "Block video ads", "Ads are cut out of the stream. During a break the same moments come from another copy of it; when every copy has ads, the picture waits until they end.");
-                    row(ui, p, "Ad breaks blocked", "", |ui| {
-                        ui.label(egui::RichText::new(s.ads_blocked.to_string()).font(bold(17.0)).color(p.accent));
-                    });
-                    ui.label(egui::RichText::new("Banners, trackers and Twitch's own promotions never load: the app doesn't ask for them.").color(p.dim));
-                    ui.add_space(14.0);
-                    switch(ui, p, &mut s.hide_reruns, "Hide reruns", "Streams that replay an old broadcast.");
-                    list_editor(ui, p, &mut self.drafts, "hidden-ch", "Hidden channels", "By the name in their link.", &mut s.hidden_channels);
-                    list_editor(ui, p, &mut self.drafts, "hidden-cat", "Hidden categories", "Their channels are hidden too.", &mut s.hidden_categories);
-                }
-                2 => {
-                    switch(ui, p, &mut s.bttv_emotes, "BetterTTV emotes", "Global, channel and shared emotes, animated ones too.");
-                    switch(ui, p, &mut s.bttv_modifiers, "Emote modifiers", "w! wide, h! and v! flipped, l! and r! turned, c! cursed, p! party, s! shaking, z! no space: before an emote.");
+                    sub(ui, p, "How it looks");
+                    slider(ui, p, "Text size in chat", &mut s.chat_font, 11.0..=20.0);
+                    switch(ui, p, &mut s.timestamps, "Times in chat", "");
+                    switch(ui, p, &mut s.badges, "Badges in chat", "");
                     switch(ui, p, &mut s.bttv_badges, "BetterTTV badges", "");
-                    switch(ui, p, &mut s.completion, "Emote completion", "Tab completes emotes and names; a colon opens a menu.");
+                    switch(ui, p, &mut s.ffz_badges, "FrankerFaceZ badges", "Supporters and bots, and channels' own moderator and VIP badges.");
+                    switch(ui, p, &mut s.readable_names, "Readable name colors", "Too dark or too bright ones are adjusted.");
+                    switch(ui, p, &mut s.split_chat, "Split chat", "Every other message has a shade.");
+                    switch(ui, p, &mut s.smooth_chat, "Smooth chat", "New messages slide in.");
+                    switch(ui, p, &mut s.chat_left, "Chat on the left", "");
+                    sub(ui, p, "Messages");
+                    switch(ui, p, &mut s.notices, "Subscriptions and raids in chat", "");
+                    switch(ui, p, &mut s.first_messages, "Mark first messages", "From people who never chatted there before.");
+                    list_editor(ui, p, &mut self.drafts, "hl", "Highlight words", "Messages with them stand out. Your own name always does.", &mut s.highlight);
                     row(ui, p, "Deleted messages", "What happens to messages moderators remove.", |ui| {
                         let name = |d| match d {
                             Deleted::Dim => "Keep, dimmed",
@@ -1266,18 +1399,17 @@ impl App {
                             }
                         });
                     });
-                    switch(ui, p, &mut s.split_chat, "Split chat", "Every other message has a shade.");
-                    switch(ui, p, &mut s.chat_left, "Chat on the left", "");
                     switch(ui, p, &mut s.hide_bots, "Hide bots", "Nightbot, StreamElements and the channel's own.");
-                    switch(ui, p, &mut s.anon_chat, "Anonymous chat", "Read chat without appearing in it, even when signed in.");
-                    list_editor(ui, p, &mut self.drafts, "hl", "Highlight words", "Messages with them stand out. Your own name always does.", &mut s.highlight);
                     list_editor(ui, p, &mut self.drafts, "bl", "Blocked words", "Messages with them don't show.", &mut s.blocked_words);
                     list_editor(ui, p, &mut self.drafts, "ig", "Ignored people", "By the name in their link.", &mut s.ignored);
+                    sub(ui, p, "You");
+                    switch(ui, p, &mut s.anon_chat, "Anonymous chat", "Read chat without appearing in it, even when signed in.");
                 }
-                3 => {
+                2 => {
+                    switch(ui, p, &mut s.bttv_emotes, "BetterTTV emotes", "Global, channel and shared emotes, animated ones too.");
                     switch(ui, p, &mut s.ffz_emotes, "FrankerFaceZ emotes", "Global and channel emotes.");
-                    switch(ui, p, &mut s.ffz_effects, "Emote effects", "ffzX, ffzY, ffzW, ffzCursed and the subwoofer ones (ffzSpin, ffzRainbow, ffzBounce…) after an emote.");
-                    switch(ui, p, &mut s.ffz_badges, "FrankerFaceZ badges", "Supporters and bots, and channels' own moderator and VIP badges.");
+                    switch(ui, p, &mut s.seventv, "7TV emotes", "Many channels use them: without it, those show as words.");
+                    slider(ui, p, "Emote size", &mut s.emote_size, 20.0..=48.0);
                     row(ui, p, "Animated emotes", "", |ui| {
                         let name = |a| match a {
                             Animate::Always => "Always move",
@@ -1290,18 +1422,20 @@ impl App {
                             }
                         });
                     });
-                    switch(ui, p, &mut s.readable_names, "Readable name colors", "Too dark or too bright ones are adjusted.");
-                    switch(ui, p, &mut s.compressor, "Audio compressor", "Evens out loud and quiet. Also a button on the player.");
-                    switch(ui, p, &mut s.stats, "Stream details", "Uptime and how far behind the broadcast you are.");
-                    switch(ui, p, &mut s.first_messages, "Mark first messages", "From people who never chatted there before.");
-                    switch(ui, p, &mut s.hide_viewers, "Hide viewer counts", "");
-                    slider(ui, p, "Text size in chat", &mut s.chat_font, 11.0..=20.0);
-                    slider(ui, p, "Emote size", &mut s.emote_size, 20.0..=48.0);
-                    switch(ui, p, &mut s.timestamps, "Times in chat", "");
-                    switch(ui, p, &mut s.badges, "Badges in chat", "");
-                    switch(ui, p, &mut s.notices, "Subscriptions and raids in chat", "");
-                    switch(ui, p, &mut s.smooth_chat, "Smooth chat", "New messages slide in.");
-                    switch(ui, p, &mut s.seventv, "7TV emotes", "Not one of the three, but many channels use them: without it, those show as words.");
+                    switch(ui, p, &mut s.completion, "Emote completion", "Tab completes emotes and names; a colon opens a menu.");
+                    switch(ui, p, &mut s.bttv_modifiers, "BetterTTV modifiers", "w! wide, h! and v! flipped, l! and r! turned, c! cursed, p! party, s! shaking, z! no space: before an emote.");
+                    switch(ui, p, &mut s.ffz_effects, "FrankerFaceZ effects", "ffzX, ffzY, ffzW, ffzCursed and the subwoofer ones (ffzSpin, ffzRainbow, ffzBounce…) after an emote.");
+                }
+                ADS => {
+                    switch(ui, p, &mut s.block_ads, "Block video ads", "Ads are cut out of the stream. During a break the same moments come from another copy of it; when every copy has ads, the picture waits until they end.");
+                    row(ui, p, "Ad breaks blocked", "", |ui| {
+                        ui.label(egui::RichText::new(s.ads_blocked.to_string()).font(bold(17.0)).color(p.accent));
+                    });
+                    ui.label(egui::RichText::new("Banners, trackers and Twitch's own promotions never load: the app doesn't ask for them.").color(p.dim));
+                    ui.add_space(14.0);
+                    switch(ui, p, &mut s.hide_reruns, "Hide reruns", "Streams that replay an old broadcast.");
+                    list_editor(ui, p, &mut self.drafts, "hidden-ch", "Hidden channels", "By the name in their link.", &mut s.hidden_channels);
+                    list_editor(ui, p, &mut self.drafts, "hidden-cat", "Hidden categories", "Their channels are hidden too.", &mut s.hidden_categories);
                 }
                 4 => {
                     let mut t = s.theme;
@@ -1314,6 +1448,7 @@ impl App {
                         acts.push(Act::Theme(t));
                     }
                     switch(ui, p, &mut s.ambient, "Ambient light", "The video's colors glow around the player.");
+                    switch(ui, p, &mut s.hide_viewers, "Hide viewer counts", "");
                 }
                 _ => self.account_section(ui, acts),
             }
@@ -1516,6 +1651,21 @@ fn row(ui: &mut Ui, p: Pal, label: &str, about: &str, control: impl FnOnce(&mut 
         ui.allocate_ui_with_layout(vec2(230.0, 30.0), egui::Layout::right_to_left(egui::Align::Center), control);
     });
     ui.add_space(12.0);
+}
+
+/// A heading between settings.
+fn sub(ui: &mut Ui, p: Pal, t: &str) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(t).font(bold(13.5)).color(p.accent));
+    ui.add_space(8.0);
+}
+
+/// Catches what's clicked beside a panel that's open: true when something was, to close it.
+/// (Below the panels' layer: those cut a hole in the video.)
+fn shade(ui: &Ui, id: &str, r: Rect) -> bool {
+    let a = egui::Area::new(Id::new(id)).order(egui::Order::Middle).constrain(false).fade_in(false).fixed_pos(r.min).show(ui.ctx(), |ui| ui.allocate_exact_size(r.size(), Sense::click()).1);
+    ui.ctx().move_to_top(a.response.layer_id);
+    a.inner.clicked() || a.inner.secondary_clicked()
 }
 
 fn switch(ui: &mut Ui, p: Pal, on: &mut bool, label: &str, about: &str) {

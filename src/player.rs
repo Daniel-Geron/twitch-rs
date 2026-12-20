@@ -192,6 +192,7 @@ pub struct Options {
     pub low_latency: bool,
     pub block_ads: bool,
     pub compressor: bool,
+    pub speed: f64,
     pub screenshot_dir: std::path::PathBuf,
 }
 
@@ -454,7 +455,7 @@ impl Player {
                 source: Some(source.clone()),
                 loading: true,
                 time: start,
-                speed: 1.0,
+                speed: opts.speed,
                 qualities,
                 playing,
                 // (mpv only tells when it changes)
@@ -468,7 +469,7 @@ impl Player {
         };
         // stop the previous video right away instead of letting it play on while we look up
         self.set("pause", json!(true));
-        self.set("speed", json!(1.0));
+        self.set("speed", json!(opts.speed));
         open(self.state.clone(), self.cmd.clone(), wake, seq, source, start, opts.clone());
         Ok(())
     }

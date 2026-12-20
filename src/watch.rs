@@ -87,6 +87,23 @@ impl App {
         })
     }
 
+    /// What the pop-out's bar shows.
+    pub fn popout_info(&self) -> Option<crate::popout::Info> {
+        let (n, _) = (self.now.as_ref()?, self.player.as_ref()?);
+        let st = self.snap();
+        // (in small steps: it's painted again for each)
+        let part = if st.edge() { 1.0 } else if st.duration > 0.0 { ((st.time / st.duration).clamp(0.0, 1.0) * 2000.0).round() as f32 / 2000.0 } else { 0.0 };
+        Some(crate::popout::Info {
+            title: format!("{}: {}", n.user.name, n.title),
+            paused: st.paused,
+            status: if st.edge() { "LIVE".into() } else { format!("{} / {}", clock(st.time), clock(st.duration)) },
+            part,
+            duration: st.duration.round(),
+            can_seek: st.duration > 0.0 && (!st.live || st.rewinds),
+            volume: if st.muted { 0.0 } else { (st.volume / 100.0).clamp(0.0, 1.0) as f32 },
+        })
+    }
+
     /// Splits chat off `r`: (the rest, chat).
     fn split_chat(&self, r: Rect) -> (Rect, Option<Rect>) {
         if !self.settings.chat_open || self.chat.is_none() || r.width() < 640.0 {
@@ -526,9 +543,9 @@ impl App {
             rx -= 40.0;
             if st.live {
                 let sr = b(rx);
-                let tip = if self.settings.block_ads { format!("Ad breaks blocked: {} now, {} in all", self.status.breaks, self.settings.ads_blocked) } else { "Ads aren't blocked. Settings, uBlock Origin".into() };
+                let tip = if self.settings.block_ads { format!("Ad breaks blocked: {} now, {} in all", self.status.breaks, self.settings.ads_blocked) } else { "Ads aren't blocked. Settings, Ads and hiding".into() };
                 if icon_button(ui, sr, icon::SHIELD, 16.0, pal, &tip).clicked() {
-                    self.settings_section = 1;
+                    self.settings_section = crate::views::ADS;
                     acts.push(Act::Go(Page::Settings));
                 }
                 if self.status.breaks > 0 {
@@ -573,6 +590,10 @@ impl App {
                     if ui.selectable_label((st.speed - s).abs() < 0.001, format!("{}×", trim_num(s))).clicked() {
                         if let Some(pl) = &self.player {
                             pl.set("speed", json!(s));
+                        }
+                        if self.now.as_ref().is_some_and(crate::app::Now::keeps_speed) {
+                            self.settings.speed = s;
+                            self.settings_dirty = true;
                         }
                     }
                 }
@@ -639,7 +660,7 @@ impl App {
         }
         let fr = Rect::from_center_size(pos2(rx - 62.0, r.center().y), vec2(112.0, 36.0));
         if !user.login.is_empty() {
-            self.follow_button(ui, fr, &user, acts);
+            self.follow_button(ui, fr, &user, false, acts);
         }
         let x = ar.right() + 14.0;
         let nr = line_at(ui, pos2(x, r.top() + 6.0), &user.name, bold(18.0), p.text, fr.left() - x - 12.0);
@@ -1205,7 +1226,7 @@ impl App {
                         ui.data_mut(|d| d.insert_temp(Id::new("chat-focus"), true));
                         close = true;
                     }
-                    if ui.button("Ignore").on_hover_text("Their messages don't show. Undo it in Settings, BetterTTV").clicked() {
+                    if ui.button("Ignore").on_hover_text("Their messages don't show. Undo it in Settings, Chat").clicked() {
                         c.lines.retain(|l| l.msg.login != login);
                         self.settings.ignored.push(login.clone());
                         self.settings_dirty = true;

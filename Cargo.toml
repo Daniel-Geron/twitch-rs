@@ -1,6 +1,6 @@
 [package]
 name = "twitch-rs"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "A lightweight native Twitch client for Windows with uBlock Origin, BetterTTV and FrankerFaceZ features built in. No Electron, no browser engine."
 license = "MIT"
@@ -22,6 +22,8 @@ serde_json = "1"
 chrono = "0.4"
 unicode-bidi = "0.3"
 open = "5"
+# Windows' folder picker
+rfd = { version = "0.15", default-features = false }
 # Windows' media controls: the volume flyout, media keys, headset buttons
 souvlaki = { version = "0.8.3", default-features = false }
 ureq = "3"

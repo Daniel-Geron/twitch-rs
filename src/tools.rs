@@ -70,3 +70,49 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(d.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
     (ok != 0).then_some(free)
 }
+
+/// Puts a file in the Recycle Bin. Windows asks first only when it can't keep it there
+/// (Ok(false): they said no).
+pub fn recycle(path: &Path, owner: isize) -> Result<bool, ()> {
+    use windows_sys::Win32::UI::Shell::*;
+    // (the shell wants backslashes, and a list that ends with an empty name)
+    let from: Vec<u16> = path.to_string_lossy().replace('/', "\\").encode_utf16().chain([0, 0]).collect();
+    // the player may still be letting go of it
+    for _ in 0..12 {
+        let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+        op.hwnd = owner as _;
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING) as u16;
+        let r = unsafe { SHFileOperationW(&mut op) };
+        if !path.exists() {
+            return Ok(true);
+        }
+        if r == 0 || op.fAnyOperationsAborted != 0 {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(())
+}
+
+/// Windows' own window for picking a folder.
+pub fn pick_folder(from: &Path, owner: isize) -> Option<PathBuf> {
+    use winit::raw_window_handle::*;
+    struct Owner(std::num::NonZeroIsize);
+    impl HasWindowHandle for Owner {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(self.0))) })
+        }
+    }
+    impl HasDisplayHandle for Owner {
+        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+            Ok(DisplayHandle::windows())
+        }
+    }
+    let mut d = rfd::FileDialog::new().set_title("Where downloads are saved").set_directory(from);
+    if let Some(w) = std::num::NonZeroIsize::new(owner) {
+        d = d.set_parent(&Owner(w));
+    }
+    d.pick_folder()
+}
