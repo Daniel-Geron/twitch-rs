@@ -195,3 +195,53 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 }
+
+// ------------------------------------------------------------------ where the window was
+
+/// The window's size and place when the app last closed, as Windows keeps them (the restored
+/// rectangle, and whether it was maximized): `[left, top, right, bottom, maximized]`.
+fn placement_file() -> std::path::PathBuf {
+    crate::store::data_dir().join("window.json")
+}
+
+fn saved_placement() -> Option<[i32; 5]> {
+    let v: [i32; 5] = serde_json::from_str(&std::fs::read_to_string(placement_file()).ok()?).ok()?;
+    let r = RECT { left: v[0], top: v[1], right: v[2], bottom: v[3] };
+    // still on a monitor that's plugged in, and not a sliver
+    let on_screen = unsafe { windows_sys::Win32::Graphics::Gdi::MonitorFromRect(&r, windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL) };
+    (!on_screen.is_null() && r.right - r.left >= 300 && r.bottom - r.top >= 200).then_some(v)
+}
+
+/// Whether the window should start hidden, to be shown where it was by `restore_placement`.
+pub fn has_saved_placement() -> bool {
+    saved_placement().is_some()
+}
+
+/// Puts the (hidden) window back where it was, and shows it.
+pub fn restore_placement(hwnd: isize) {
+    let Some(v) = saved_placement() else { return };
+    unsafe {
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        wp.showCmd = (if v[4] != 0 { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL }) as u32;
+        wp.rcNormalPosition = RECT { left: v[0], top: v[1], right: v[2], bottom: v[3] };
+        SetWindowPlacement(hwnd as HWND, &wp);
+    }
+}
+
+/// Remembers the window's size and place for next time.
+pub fn save_placement(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd as HWND, &mut wp) == 0 {
+            return;
+        }
+        let r = wp.rcNormalPosition;
+        let max = wp.showCmd == SW_SHOWMAXIMIZED as u32 || (wp.showCmd == SW_SHOWMINIMIZED as u32 && wp.flags & WPF_RESTORETOMAXIMIZED != 0);
+        let _ = std::fs::write(placement_file(), format!("[{},{},{},{},{}]", r.left, r.top, r.right, r.bottom, max as i32));
+    }
+}

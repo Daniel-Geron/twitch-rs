@@ -225,6 +225,7 @@ pub enum Undo {
     Category(String),
     Unfollow(User),
     Watched(Watched),
+    AllWatched(Vec<Watched>),
 }
 
 pub enum Act {
@@ -260,6 +261,10 @@ pub enum Act {
     /// sends what's in the chat box
     Send,
     ForgetWatched(String),
+    /// takes a search off the recent ones
+    ForgetSearch(String),
+    /// empties Continue watching
+    ForgetAllWatched,
     /// asks what to save of it
     Download(Item),
     /// puts a downloaded file in the Recycle Bin
@@ -268,6 +273,9 @@ pub enum Act {
     Undo,
     Shortcuts,
 }
+
+/// The speeds offered for recordings, clips and downloads.
+pub const SPEEDS: [f64; 9] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 
 pub struct App {
     pub ctx: egui::Context,
@@ -296,6 +304,12 @@ pub struct App {
     pub signing_in: bool,
     pub search_text: String,
     pub search_focus: bool,
+    /// the search suggestion picked with the arrow keys
+    pub suggest_sel: Option<usize>,
+    /// narrows the lists on Browse and category pages
+    pub filter: String,
+    /// all offline followed channels in the sidebar, not just the first few
+    pub side_all: bool,
     /// the page on screen and when it appeared (it fades in)
     pub page_key: String,
     pub page_since: f64,
@@ -398,6 +412,9 @@ impl App {
             signing_in: false,
             search_text: String::new(),
             search_focus: false,
+            suggest_sel: None,
+            filter: String::new(),
+            side_all: false,
             page_key: String::new(),
             page_since: 0.0,
             page_fade: 1.0,
@@ -554,6 +571,7 @@ impl App {
                 self.close_video();
             }
         }
+        self.filter.clear();
         // the search box shows the query of the page on screen
         if !self.search_focus_active() {
             self.search_text = if let Page::Search(s) = &self.page { s.query.clone() } else { String::new() };
@@ -789,6 +807,30 @@ impl App {
         self.load_source(t.max(0.0));
         // what was said back then, instead of what's said now
         self.open_chat();
+    }
+
+    pub fn set_speed(&mut self, s: f64) {
+        if let Some(pl) = &self.player {
+            pl.set("speed", json!(s));
+        }
+        if self.now.as_ref().is_some_and(Now::keeps_speed) {
+            self.settings.speed = s;
+            self.settings_dirty = true;
+        }
+    }
+
+    /// The next speed up or down the list (not at the live edge, where it can't go faster).
+    fn step_speed(&mut self, up: bool) {
+        let (Some(n), Some(p)) = (&self.now, &self.player) else { return };
+        if n.live && !n.behind() {
+            return;
+        }
+        let cur = p.snapshot(|s| s.speed);
+        let next = if up { SPEEDS.iter().copied().find(|s| *s > cur + 0.001) } else { SPEEDS.iter().copied().rev().find(|s| *s < cur - 0.001) };
+        if let Some(s) = next {
+            self.set_speed(s);
+            self.toast(format!("Speed {}×", crate::watch::trim_num(s)));
+        }
     }
 
     pub fn seek_by(&mut self, dt: f64) {
@@ -1347,9 +1389,27 @@ impl App {
                             self.lib.watched.sort_by_key(|w| std::cmp::Reverse(w.when));
                         }
                     }
+                    Some(Undo::AllWatched(list)) => {
+                        for w in list {
+                            if self.lib.position(&w.id).is_none() {
+                                self.lib.watched.push(w);
+                            }
+                        }
+                        self.lib.watched.sort_by_key(|w| std::cmp::Reverse(w.when));
+                    }
                     None => {}
                 }
                 (self.settings_dirty, self.lib_dirty) = (true, true);
+            }
+            Act::ForgetSearch(q) => {
+                self.lib.searches.retain(|s| *s != q);
+                self.lib_dirty = true;
+                self.search_focus = true;
+            }
+            Act::ForgetAllWatched => {
+                let all = std::mem::take(&mut self.lib.watched);
+                self.toast_undo("Continue watching cleared", Undo::AllWatched(all));
+                self.lib_dirty = true;
             }
             Act::ForgetWatched(id) => {
                 if let Some(w) = self.lib.position(&id).cloned() {
@@ -1453,6 +1513,9 @@ impl App {
             self.search_focus = true;
             return;
         }
+        if !matches!(self.page, Page::Watch) && pressed(Key::Home) {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("scroll-top"), true));
+        }
         if ctrl(Key::R) || pressed(Key::F5) {
             self.refresh();
         }
@@ -1473,6 +1536,22 @@ impl App {
             if pressed(k) {
                 self.seek_by(dt);
             }
+        }
+        // like YouTube: 0 to 9 jump to that tenth of a recording; < and > change the speed
+        if !self.now.as_ref().is_some_and(|n| n.live) {
+            let digits = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            if let Some(d) = digits.iter().position(|k| pressed(*k)) {
+                if let Some(len) = self.player.as_ref().map(|p| p.snapshot(|s| s.duration)).filter(|l| *l > 0.0) {
+                    self.seek(len * d as f64 / 10.0);
+                }
+            }
+        }
+        let typed = |c: &str| ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == c)));
+        if typed(">") {
+            self.step_speed(true);
+        }
+        if typed("<") {
+            self.step_speed(false);
         }
         if pressed(Key::M) {
             if let Some(p) = &self.player {
@@ -1701,6 +1780,10 @@ impl backend::App for App {
     }
 
     fn on_exit(&mut self) {
+        // (full screen covers the monitor: the size before it was saved last time)
+        if !self.fullscreen && std::env::var_os("UI_TEST_POS").is_none() {
+            crate::frame::save_placement(backend::HWND.load(std::sync::atomic::Ordering::Relaxed));
+        }
         self.save_position();
         self.downloads_stop();
         self.flush();

@@ -583,18 +583,12 @@ impl App {
         }
         if !st.edge() {
             let sr = Rect::from_center_size(pos2(end - 28.0, row_y), vec2(50.0, 32.0));
-            let sresp = text_button(ui, sr, "speed", &format!("{}×", trim_num(st.speed)), pal, fg, "Speed");
+            let sresp = text_button(ui, sr, "speed", &format!("{}×", trim_num(st.speed)), pal, fg, "Speed (< and >)");
             egui::Popup::menu(&sresp).show(|ui| {
                 ui.set_min_width(110.0);
-                for s in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+                for s in crate::app::SPEEDS {
                     if ui.selectable_label((st.speed - s).abs() < 0.001, format!("{}×", trim_num(s))).clicked() {
-                        if let Some(pl) = &self.player {
-                            pl.set("speed", json!(s));
-                        }
-                        if self.now.as_ref().is_some_and(crate::app::Now::keeps_speed) {
-                            self.settings.speed = s;
-                            self.settings_dirty = true;
-                        }
+                        self.set_speed(s);
                     }
                 }
             });
@@ -1449,7 +1443,7 @@ fn complete(c: &mut Chat, back: bool) {
     }
 }
 
-fn trim_num(s: f64) -> String {
+pub fn trim_num(s: f64) -> String {
     let t = format!("{s:.2}");
     t.trim_end_matches('0').trim_end_matches('.').to_string()
 }

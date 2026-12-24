@@ -80,6 +80,8 @@ Watching and reading chat need no account, and the heart on a channel follows it
 | Space / K | play / pause |
 | ← / → | back / forward 10 s |
 | J / L | back / forward 30 s |
+| 0 to 9 | jump to that tenth of a video |
+| < / > | slower / faster |
 | ↑ / ↓ | volume |
 | M | mute |
 | F | full screen |
@@ -87,7 +89,8 @@ Watching and reading chat need no account, and the heart on a channel follows it
 | C | show / hide chat |
 | I | mini player |
 | P | pop-out player |
-| / or Ctrl+L | search |
+| / or Ctrl+L | search (↑ / ↓ pick a suggestion) |
+| Home | back to the top of the page |
 | Alt+←, Backspace, mouse back button | back |
 | F5 | refresh |
 | Ctrl+, | settings |

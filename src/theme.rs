@@ -35,6 +35,7 @@ pub mod icon {
     pub const HIDE: &str = "\u{ED1A}";
     pub const LIST: &str = "\u{E8FD}";
     pub const DOWN: &str = "\u{E70D}";
+    pub const UP: &str = "\u{E70E}";
     pub const COPY: &str = "\u{E8C8}";
     pub const LINK: &str = "\u{E71B}";
     pub const FORWARD: &str = "\u{E72A}";

@@ -25,6 +25,8 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 2] = [
             ("Space or K", "Play / pause"),
             ("← / →", "Back / forward 10 s"),
             ("J / L", "Back / forward 30 s"),
+            ("0 to 9", "Jump to that tenth of a video"),
+            ("< / >", "Slower / faster"),
             ("↑ / ↓", "Volume"),
             ("M", "Mute"),
             ("F", "Full screen"),
@@ -40,6 +42,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 2] = [
             ("/ or Ctrl+L", "Search"),
             ("Alt+← / Alt+→", "Back / forward a page"),
             ("Backspace", "Back"),
+            ("Home", "Back to the top"),
             ("F5", "Refresh"),
             ("Ctrl+,", "Settings"),
             ("Esc", "Close what's open"),
@@ -402,11 +405,41 @@ impl App {
         if sresp.clicked() {
             self.search_focus = true;
         }
+        // followed channels that match, and recent searches
+        let mut rows: Vec<(Option<User>, String)> = vec![];
+        if focused {
+            let q = self.search_text.trim().to_lowercase();
+            if !q.is_empty() {
+                let all = self.lib.follows.iter().chain(self.me.data.iter().flat_map(|m| m.follows.iter()));
+                for u in all.filter(|u| u.login.contains(&q) || u.name.to_lowercase().contains(&q)) {
+                    if rows.len() < 6 && !rows.iter().any(|r| r.0.as_ref().is_some_and(|x| x.login == u.login)) {
+                        rows.push((Some(u.clone()), u.name.clone()));
+                    }
+                }
+            }
+            rows.extend(self.lib.searches.iter().filter(|s| s.to_lowercase().contains(&q) && s.to_lowercase() != q).take(6).map(|s| (None, s.clone())));
+            // the arrow keys go through them (taken before the text box sees them)
+            if !rows.is_empty() {
+                let n = rows.len();
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                    self.suggest_sel = Some(self.suggest_sel.map_or(0, |i| (i + 1).min(n - 1)));
+                }
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                    self.suggest_sel = self.suggest_sel.and_then(|i| i.checked_sub(1));
+                }
+            }
+            self.suggest_sel = self.suggest_sel.filter(|i| *i < rows.len());
+        } else {
+            self.suggest_sel = None;
+        }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(vec2(2.0, 5.0))));
         bare_field(&mut child);
         let te = bidi::text_edit(&mut child, &mut self.search_text, font(15.5), false, "search", |t| {
             t.id(Id::new("search-box")).hint_text("Search, or paste a Twitch link").frame(egui::Frame::NONE).desired_width(f32::INFINITY).vertical_align(egui::Align::Center)
         });
+        if te.changed() {
+            self.suggest_sel = None;
+        }
         if std::mem::take(&mut self.search_focus) {
             // like a browser's address bar: focusing selects what's there, so typing replaces it
             te.request_focus();
@@ -424,34 +457,26 @@ impl App {
                 self.search_focus = true;
             }
         }
-        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.search_text.trim().is_empty() {
-            acts.push(Act::Search(self.search_text.clone()));
-        }
-        // followed channels that match, and recent searches
-        if !focused {
-            return;
-        }
-        let q = self.search_text.trim().to_lowercase();
-        let mut rows: Vec<(Option<User>, String)> = vec![];
-        if !q.is_empty() {
-            let all = self.lib.follows.iter().chain(self.me.data.iter().flat_map(|m| m.follows.iter()));
-            for u in all.filter(|u| u.login.contains(&q) || u.name.to_lowercase().contains(&q)) {
-                if rows.len() < 6 && !rows.iter().any(|r| r.0.as_ref().is_some_and(|x| x.login == u.login)) {
-                    rows.push((Some(u.clone()), u.name.clone()));
-                }
+        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            match self.suggest_sel.take().and_then(|i| rows.get(i).cloned()) {
+                Some((Some(u), _)) => acts.push(Act::Channel(u.login)),
+                Some((None, text)) => acts.push(Act::Search(text)),
+                None if !self.search_text.trim().is_empty() => acts.push(Act::Search(self.search_text.clone())),
+                None => {}
             }
-        }
-        rows.extend(self.lib.searches.iter().filter(|s| s.to_lowercase().contains(&q) && s.to_lowercase() != q).take(6).map(|s| (None, s.clone())));
-        if rows.is_empty() {
             return;
         }
+        if !focused || rows.is_empty() {
+            return;
+        }
+        let sel = self.suggest_sel;
         egui::Area::new(Id::new("suggest")).order(egui::Order::Foreground).fixed_pos(pos2(sbox.left(), sbox.bottom() + 6.0)).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).corner_radius(14).inner_margin(egui::Margin::symmetric(0, 8)).show(ui, |ui| {
                 ui.set_width(sbox.width());
-                for (user, text) in rows {
+                for (i, (user, text)) in rows.into_iter().enumerate() {
                     let (rr, resp) = ui.allocate_exact_size(vec2(sbox.width(), 36.0), Sense::click());
-                let resp = resp.on_hover_cursor(HAND);
-                    if resp.hovered() {
+                    let resp = resp.on_hover_cursor(HAND);
+                    if resp.hovered() || sel == Some(i) {
                         ui.painter().rect_filled(rr, 0.0, p.hover);
                     }
                     let c = pos2(rr.left() + 22.0, rr.center().y);
@@ -461,11 +486,21 @@ impl App {
                             ui.painter().text(c, Align2::CENTER_CENTER, icon::HISTORY, icon_font(14.0), p.dim);
                         }
                     }
-                    line_at(ui, pos2(rr.left() + 46.0, rr.center().y - 10.0), &text, bold(15.0), p.text, rr.width() - 60.0);
+                    // recent searches can be taken off the list
+                    let forget = Rect::from_center_size(pos2(rr.right() - 22.0, rr.center().y), vec2(28.0, 28.0));
+                    let over_forget = user.is_none() && ui.rect_contains_pointer(forget);
+                    if user.is_none() && (resp.hovered() || sel == Some(i)) {
+                        if over_forget {
+                            ui.painter().rect_filled(forget, 14.0, p.surface);
+                        }
+                        ui.painter().text(forget.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(10.0), if over_forget { p.text } else { p.dim });
+                    }
+                    line_at(ui, pos2(rr.left() + 46.0, rr.center().y - 10.0), &text, bold(15.0), p.text, rr.width() - if user.is_none() { 90.0 } else { 60.0 });
                     // a press (not click): the text box loses focus on mouse down
                     if resp.is_pointer_button_down_on() || resp.clicked() {
                         acts.push(match user {
                             Some(u) => Act::Channel(u.login),
+                            None if over_forget => Act::ForgetSearch(text),
                             None => Act::Search(text),
                         });
                         ui.memory_mut(|m| m.surrender_focus(Id::new("search-box")));
@@ -511,7 +546,10 @@ impl App {
                 if resp.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
-                if resp.clicked() {
+                if resp.clicked() && on {
+                    // the page that's open: back to its top
+                    ui.data_mut(|d| d.insert_temp(Id::new("scroll-top"), true));
+                } else if resp.clicked() {
                     acts.push(Act::Go(match *key {
                         "home" => Page::Home,
                         "browse" => Page::Browse,
@@ -607,7 +645,11 @@ impl App {
         if !offline.is_empty() {
             ui.add_space(10.0);
             heading(ui, "Offline");
-            for u in offline {
+            // a long list folds, so the live ones above stay easy to find
+            const FOLDED: usize = 8;
+            let more = offline.len().saturating_sub(FOLDED);
+            let n = if self.side_all { offline.len() } else { FOLDED };
+            for u in offline.into_iter().take(n) {
                 let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 36.0), Sense::click());
                 let resp = resp.on_hover_cursor(HAND);
                 if !ui.is_rect_visible(rr) {
@@ -620,6 +662,19 @@ impl App {
                 line_at(ui, pos2(row.left() + 50.0, row.center().y - 10.0), &u.name, font(14.0), p.dim, row.width() - 60.0);
                 if resp.clicked() {
                     acts.push(Act::Channel(u.login));
+                }
+            }
+            if more > 0 {
+                let (rr, resp) = ui.allocate_exact_size(vec2(r.width(), 32.0), Sense::click());
+                let resp = resp.on_hover_cursor(HAND);
+                let row = rr.shrink2(vec2(12.0, 0.0));
+                let h = hover_fade(ui, resp.id, resp.hovered());
+                ui.painter().rect_filled(row, 10.0, p.hover.gamma_multiply(h));
+                let (ic, label) = if self.side_all { (icon::UP, "Show less".to_string()) } else { (icon::DOWN, format!("Show {more} more")) };
+                ui.painter().text(pos2(row.left() + 26.0, row.center().y), Align2::CENTER_CENTER, ic, icon_font(12.0), p.link);
+                ui.painter().text(pos2(row.left() + 50.0, row.center().y), Align2::LEFT_CENTER, label, bold(13.5), p.link);
+                if resp.clicked() {
+                    self.side_all = !self.side_all;
                 }
             }
         }
@@ -889,6 +944,49 @@ impl App {
         }
     }
 
+    /// A box at the end of a row of chips that narrows the list below as you type.
+    fn filter_box(&mut self, ui: &mut Ui, hint: &str) {
+        let p = self.pal;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(240.0_f32.min(ui.available_width()), 32.0), Sense::hover());
+            let id = Id::new("list-filter");
+            let focused = ui.memory(|m| m.has_focus(id));
+            ui.painter().rect(r, 16.0, if focused { p.bg } else { p.field }, Stroke::new(1.0, if focused { p.link } else { p.line }), StrokeKind::Inside);
+            ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, icon::SEARCH, icon_font(13.0), p.dim);
+            let has_text = !self.filter.is_empty();
+            let field = Rect::from_min_max(pos2(r.left() + 32.0, r.top()), pos2(r.right() - if has_text { 30.0 } else { 12.0 }, r.bottom()));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(vec2(2.0, 4.0))));
+            bare_field(&mut child);
+            let te = bidi::text_edit(&mut child, &mut self.filter, font(14.0), false, "filter", |t| {
+                t.id(id).hint_text(hint).frame(egui::Frame::NONE).desired_width(f32::INFINITY).vertical_align(egui::Align::Center)
+            });
+            if te.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.filter.clear();
+            }
+            if has_text {
+                let cr = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), vec2(24.0, 24.0));
+                if icon_button(ui, cr, icon::CLOSE, 10.0, p, "Clear").clicked() {
+                    self.filter.clear();
+                }
+            }
+        });
+    }
+
+    /// Whether any of these has what's typed in the filter box.
+    fn found(&self, hay: &[&str]) -> bool {
+        let q = self.filter.trim().to_lowercase();
+        q.is_empty() || hay.iter().any(|h| h.to_lowercase().contains(&q))
+    }
+
+    fn found_streams(&self, list: &[Stream]) -> Vec<Stream> {
+        list.iter().filter(|s| self.found(&[&s.user.name, &s.user.login, &s.title, &s.game]) || s.tags.iter().any(|t| self.found(&[t]))).cloned().collect()
+    }
+
+    fn nothing_found(&mut self, ui: &mut Ui) {
+        let p = self.pal;
+        centered_note(ui, p, icon::SEARCH, "Nothing matches", &format!("Nothing here has \u{201c}{}\u{201d} in it.", self.filter.trim()));
+    }
+
     fn streams(&mut self, ui: &mut Ui, list: &[Stream], acts: &mut Vec<Act>) {
         let list: Vec<&Stream> = list.iter().filter(|s| self.shows(s)).collect();
         grid(ui, list.len(), 300.0, |w| w * 9.0 / 16.0 + 92.0, |ui, r, i| self.stream_card(ui, r, list[i], acts));
@@ -952,7 +1050,9 @@ impl App {
             let b = std::mem::take(&mut self.browse);
             if self.ready(ui, &b, acts) {
                 if let Some((streams, _)) = &b.data {
-                    self.streams(ui, streams, acts);
+                    // not again the ones already under Live now
+                    let others: Vec<Stream> = streams.iter().filter(|s| !live.iter().any(|l| l.user.login == s.user.login)).cloned().collect();
+                    self.streams(ui, &others, acts);
                 }
             }
             self.browse = b;
@@ -994,12 +1094,25 @@ impl App {
                 if chip(ui, "Live channels", self.browse_live, p).clicked() {
                     self.browse_live = true;
                 }
+                self.filter_box(ui, if self.browse_live { "Find a channel" } else { "Find a category" });
             });
             ui.add_space(14.0);
             let b = std::mem::take(&mut self.browse);
             if self.ready(ui, &b, acts) {
                 if let Some((streams, cats)) = &b.data {
-                    if self.browse_live { self.streams(ui, streams, acts) } else { self.categories(ui, cats, acts) }
+                    if self.browse_live {
+                        let list = self.found_streams(streams);
+                        self.streams(ui, &list, acts);
+                        if list.is_empty() && !streams.is_empty() {
+                            self.nothing_found(ui);
+                        }
+                    } else {
+                        let list: Vec<Category> = cats.iter().filter(|c| self.found(&[&c.name])).cloned().collect();
+                        self.categories(ui, &list, acts);
+                        if list.is_empty() && !cats.is_empty() {
+                            self.nothing_found(ui);
+                        }
+                    }
                 }
             }
             self.browse = b;
@@ -1028,10 +1141,22 @@ impl App {
                 if chip(ui, "Clips of the week", s.clips, p).clicked() {
                     s.clips = true;
                 }
+                self.filter_box(ui, if s.clips { "Find a clip" } else { "Find a channel" });
             });
             ui.add_space(14.0);
-            let (streams, clips) = (&c.streams, &c.clips);
-            if s.clips { self.clips(ui, clips, acts) } else { self.streams(ui, streams, acts) }
+            if s.clips {
+                let list: Vec<Clip> = c.clips.iter().filter(|k| self.found(&[&k.title, &k.user.name, &k.user.login])).cloned().collect();
+                self.clips(ui, &list, acts);
+                if list.is_empty() && !c.clips.is_empty() {
+                    self.nothing_found(ui);
+                }
+            } else {
+                let list = self.found_streams(&c.streams);
+                self.streams(ui, &list, acts);
+                if list.is_empty() && !c.streams.is_empty() {
+                    self.nothing_found(ui);
+                }
+            }
         });
     }
 
@@ -1316,8 +1441,16 @@ impl App {
     fn history_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let p = self.pal;
         page(ui, "history", |ui| {
-            title(ui, p, "Continue watching");
             let list = self.lib.watched.clone();
+            let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 0.0));
+            title(ui, p, "Continue watching");
+            if !list.is_empty() {
+                let w = text_w(ui, "Clear all", bold(14.0)) + 28.0;
+                let r = Rect::from_min_size(pos2(row.right() - w, row.top() + 2.0), vec2(w, 32.0));
+                if pill(ui, r, "Clear all", false, p).on_hover_cursor(HAND).on_hover_text("Empties the list. You can undo it.").clicked() {
+                    acts.push(Act::ForgetAllWatched);
+                }
+            }
             if list.is_empty() {
                 centered_note(ui, p, icon::HISTORY, "Nothing here yet", "Broadcasts you start watching show up here, and go on where you left off.");
             }
@@ -1530,7 +1663,11 @@ fn plain_markdown(t: &str) -> String {
 }
 
 pub fn page(ui: &mut Ui, salt: &str, f: impl FnOnce(&mut Ui)) {
+    let to_top = ui.data_mut(|d| d.remove_temp::<bool>(Id::new("scroll-top"))).unwrap_or(false);
     egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
+        if to_top {
+            ui.scroll_to_rect(Rect::from_min_size(ui.min_rect().min, vec2(1.0, 1.0)), Some(egui::Align::TOP));
+        }
         ui.horizontal(|ui| {
             ui.add_space(28.0);
             ui.vertical(|ui| {

@@ -40,6 +40,8 @@ fn main() {
         .with_app_id("twitch-rs")
         .with_inner_size([1400.0, 860.0])
         .with_min_inner_size([760.0, 500.0])
+        // shown where it was last time, once it's been put there
+        .with_visible(std::env::var_os("UI_TEST_POS").is_some() || !frame::has_saved_placement())
         .with_icon(egui::IconData { rgba, width, height });
     if let Err(e) = backend::run(viewport, app::App::new) {
         eprintln!("{e}");

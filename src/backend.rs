@@ -309,6 +309,9 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
         };
         set_main_window(&window);
         crate::frame::install(HWND.load(std::sync::atomic::Ordering::Relaxed), &self.ctx);
+        if window.is_visible() == Some(false) {
+            crate::frame::restore_placement(HWND.load(std::sync::atomic::Ordering::Relaxed));
+        }
         let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
         let state = egui_winit::State::new(
