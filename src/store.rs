@@ -1,7 +1,7 @@
 //! Everything the app keeps on disk, in `%APPDATA%\twitch-rs`: settings, the channels you
 //! follow here, and where you were in recordings.
 
-use crate::tw::User;
+use crate::tw::{Category, User};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -75,6 +75,8 @@ pub struct Settings {
     pub hidden_channels: Vec<String>,
     pub hidden_categories: Vec<String>,
     pub hide_reruns: bool,
+    /// the language of the channels on category and tag pages (Twitch's code; empty: any)
+    pub stream_lang: String,
     // BetterTTV
     pub bttv_emotes: bool,
     pub bttv_badges: bool,
@@ -133,6 +135,7 @@ impl Default for Settings {
             hidden_channels: vec![],
             hidden_categories: vec![],
             hide_reruns: false,
+            stream_lang: String::new(),
             bttv_emotes: true,
             bttv_badges: true,
             bttv_modifiers: true,
@@ -212,6 +215,8 @@ pub struct Watched {
 pub struct Library {
     /// channels followed in this app (no account needed)
     pub follows: Vec<User>,
+    /// categories followed in this app
+    pub categories: Vec<Category>,
     /// newest first
     pub watched: Vec<Watched>,
     pub searches: Vec<String>,
@@ -222,6 +227,10 @@ pub struct Library {
 impl Library {
     pub fn follows(&self, login: &str) -> bool {
         self.follows.iter().any(|u| u.login == login)
+    }
+
+    pub fn follows_category(&self, slug: &str) -> bool {
+        self.categories.iter().any(|c| c.slug == slug)
     }
 
     /// Remembers the place in a recording; near its end it counts as finished (0).

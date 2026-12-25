@@ -77,6 +77,9 @@ fn unescape(v: &str) -> String {
 }
 
 /// One line of IRC, as an event (`None`: nothing we show).
+/// The notices that only repeat a change of the room's rules.
+const ROOM_MODES: [&str; 11] = ["slow_on", "slow_off", "followers_on", "followers_on_zero", "followers_off", "subs_on", "subs_off", "emote_only_on", "emote_only_off", "r9k_on", "r9k_off"];
+
 fn parse(line: &str) -> Option<Event> {
     let (tags, rest) = match line.strip_prefix('@') {
         Some(l) => l.split_once(' ')?,
@@ -130,6 +133,8 @@ fn parse(line: &str) -> Option<Event> {
         }
         "CLEARCHAT" => Some(Event::ClearUser(text.to_string(), tag("ban-duration").parse().unwrap_or(0))),
         "CLEARMSG" => Some(Event::ClearMessage(tag("target-msg-id").to_string())),
+        // (a room's rules changing come as ROOMSTATE too, which says it already)
+        "NOTICE" if ROOM_MODES.contains(&tag("msg-id")) => None,
         "NOTICE" => Some(Event::Notice(text.to_string())),
         "ROOMSTATE" => {
             // (one rule when it changes, all of them on joining)
@@ -312,5 +317,7 @@ mod tests {
         assert_eq!(parse("@target-msg-id=x :tmi.twitch.tv CLEARMSG #c :text"), Some(Event::ClearMessage("x".into())));
         assert_eq!(parse("@slow=30 :tmi.twitch.tv ROOMSTATE #c"), Some(Event::Rule("slow".into(), 30)));
         assert_eq!(parse("@emote-only=0;slow=0 :tmi.twitch.tv ROOMSTATE #c"), None);
+        assert_eq!(parse("@msg-id=subs_off :tmi.twitch.tv NOTICE #c :This room is no longer in subscribers-only mode."), None);
+        assert_eq!(parse("@msg-id=msg_banned :tmi.twitch.tv NOTICE #c :You are banned."), Some(Event::Notice("You are banned.".into())));
     }
 }

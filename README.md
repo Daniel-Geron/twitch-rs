@@ -66,6 +66,14 @@
 - Download videos and clips (the quality you pick, audio only, or just a part) and play them in the app, offline too
 - Low latency, usually 2–5 s behind the broadcast
 - Ambient light around the video
+- Chapters in recordings, marked on the seek bar
+
+### Browsing
+
+- Channel pages with schedule, broadcasts, highlights, uploads (newest or most viewed), clips and panels
+- Categories sorted by most or fewest viewers, in the language you pick, with their popular videos and clips
+- Follow categories as well as channels; they show on Home
+- Click a stream's tag to see who else is live with it
 
 ## Your account
 
@@ -90,7 +98,7 @@ Watching and reading chat need no account, and the heart on a channel follows it
 | I | mini player |
 | P | pop-out player |
 | / or Ctrl+L | search (↑ / ↓ pick a suggestion) |
-| Home | back to the top of the page |
+| Home | top of the page, or the start of a video |
 | Alt+←, Backspace, mouse back button | back |
 | F5 | refresh |
 | Ctrl+, | settings |

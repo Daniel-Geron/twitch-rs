@@ -166,7 +166,8 @@ pub struct Clip {
     pub vod: Option<(String, f64)>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Category {
     pub name: String,
     pub slug: String,
@@ -183,6 +184,25 @@ pub struct Panel {
     pub text: String,
 }
 
+/// A stream on a channel's schedule.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Segment {
+    /// unix seconds; `end` 0 when it has none
+    pub start: i64,
+    pub end: i64,
+    pub title: String,
+    pub game: String,
+    pub game_slug: String,
+}
+
+/// A part of a recording (Twitch makes one per category played).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chapter {
+    pub start: f64,
+    pub secs: f64,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Channel {
     pub user: User,
@@ -194,6 +214,9 @@ pub struct Channel {
     pub last_live: i64,
     pub videos: Vec<Video>,
     pub highlights: Vec<Video>,
+    pub uploads: Vec<Video>,
+    /// the streams to come, soonest first
+    pub schedule: Vec<Segment>,
     pub panels: Vec<Panel>,
     pub socials: Vec<(String, String)>,
 }
@@ -322,10 +345,47 @@ pub struct CategoryPage {
     pub followers: u64,
     pub streams: Vec<Stream>,
     pub clips: Vec<Clip>,
+    /// the most watched this week
+    pub videos: Vec<Video>,
 }
 
-pub fn category_page(slug: &str) -> Result<CategoryPage, String> {
-    let q = format!("query($s:String!){{game(slug:$s){{{GAME} followersCount streams(first:100,options:{{sort:VIEWER_COUNT}}){{edges{{node{{{STREAM} broadcaster{{{USER}}}}}}}}} clips(first:50,criteria:{{period:LAST_WEEK}}){{edges{{node{{{CLIP}}}}}}}}}}}");
+/// Stream languages to pick from: Twitch's code and the name.
+pub const LANGUAGES: [(&str, &str); 14] = [
+    ("", "Any language"),
+    ("EN", "English"),
+    ("ES", "Spanish"),
+    ("DE", "German"),
+    ("FR", "French"),
+    ("PT", "Portuguese"),
+    ("IT", "Italian"),
+    ("RU", "Russian"),
+    ("JA", "Japanese"),
+    ("KO", "Korean"),
+    ("ZH", "Chinese"),
+    ("AR", "Arabic"),
+    ("HE", "Hebrew"),
+    ("TR", "Turkish"),
+];
+
+/// Options for lists of streams: `fewest` viewers first, and in this `lang` (empty: any).
+/// `quoted`: a category's streams take the language as a string, the top list as a name.
+fn stream_options(fewest: bool, lang: &str, quoted: bool) -> String {
+    let sort = if fewest { "VIEWER_COUNT_ASC" } else { "VIEWER_COUNT" };
+    // (only the codes listed: anything else from the settings file means any)
+    let lang = LANGUAGES.iter().find(|l| l.0 == lang).map_or("", |l| l.0);
+    match (lang.is_empty(), quoted) {
+        (true, _) => format!("sort:{sort}"),
+        (false, true) => format!("sort:{sort},languages:[\"{lang}\"]"),
+        (false, false) => format!("sort:{sort},languages:[{lang}]"),
+    }
+}
+
+pub fn category_page(slug: &str, fewest: bool, lang: &str) -> Result<CategoryPage, String> {
+    let opts = stream_options(fewest, lang, true);
+    let q = format!(
+        "query($s:String!){{game(slug:$s){{{GAME} followersCount streams(first:100,options:{{{opts}}}){{edges{{node{{{STREAM} broadcaster{{{USER}}}}}}}}} clips(first:50,criteria:{{period:LAST_WEEK}}){{edges{{node{{{CLIP}}}}}}} \
+         videos(first:40,sort:VIEWS){{edges{{node{{{VIDEO}}}}}}}}}}}"
+    );
     let d = gql(&q, json!({ "s": slug }))?;
     let g = d.get("game").filter(|g| !g.is_null()).ok_or("There's no such category.")?;
     Ok(CategoryPage {
@@ -333,14 +393,67 @@ pub fn category_page(slug: &str) -> Result<CategoryPage, String> {
         followers: n(g, "followersCount"),
         streams: nodes(g.get("streams")).into_iter().filter_map(|v| stream(v, None)).collect(),
         clips: nodes(g.get("clips")).into_iter().map(clip).collect(),
+        videos: nodes(g.get("videos")).into_iter().map(video).collect(),
     })
+}
+
+/// Live streams with this tag, the most watched first (Twitch gives 30 at most).
+pub fn tag_streams(tag: &str, lang: &str) -> Result<Vec<Stream>, String> {
+    let opts = stream_options(false, lang, false);
+    let q = format!("query($t:[String!]){{streams(first:30,options:{{{opts},freeformTags:$t}}){{edges{{node{{{STREAM} broadcaster{{{USER}}}}}}}}}}}");
+    let d = gql(&q, json!({ "t": [tag] }))?;
+    Ok(nodes(d.get("streams")).into_iter().filter_map(|v| stream(v, None)).collect())
+}
+
+/// A channel's most watched videos of all kinds.
+pub fn popular_videos(login: &str) -> Result<Vec<Video>, String> {
+    let d = gql(&format!("query($l:String!){{user(login:$l){{videos(first:60,sort:VIEWS){{edges{{node{{{VIDEO}}}}}}}}}}}"), json!({ "l": login }))?;
+    Ok(nodes(d.pointer("/user/videos")).into_iter().map(video).collect())
+}
+
+/// The parts of a recording, by the category played.
+pub fn chapters(id: &str) -> Result<Vec<Chapter>, String> {
+    let q = "query($i:ID!){video(id:$i){moments(momentRequestType:VIDEO_CHAPTER_MARKERS){edges{node{description positionMilliseconds durationMilliseconds details{... on GameChangeMomentDetails{game{displayName}}}}}}}}";
+    let d = gql(q, json!({ "i": id }))?;
+    let mut list: Vec<Chapter> = nodes(d.pointer("/video/moments"))
+        .into_iter()
+        .map(|m| {
+            let game = m.pointer("/details/game/displayName").and_then(Value::as_str).unwrap_or("");
+            Chapter {
+                start: n(m, "positionMilliseconds") as f64 / 1000.0,
+                secs: n(m, "durationMilliseconds") as f64 / 1000.0,
+                name: if game.is_empty() { s(m, "description") } else { game.to_string() },
+            }
+        })
+        .collect();
+    list.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Ok(list)
+}
+
+/// The schedule's streams still to come (or going on), soonest first.
+fn schedule(v: Option<&Value>, now: i64) -> Vec<Segment> {
+    let mut out: Vec<Segment> = v
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|g| !g.get("isCancelled").and_then(Value::as_bool).unwrap_or(false))
+        .map(|g| {
+            let cat = g.pointer("/categories/0").cloned().unwrap_or(Value::Null);
+            Segment { start: time(&s(g, "startAt")), end: time(&s(g, "endAt")), title: s(g, "title"), game: s(&cat, "displayName"), game_slug: s(&cat, "slug") }
+        })
+        .filter(|g| g.start > 0 && (if g.end > 0 { g.end } else { g.start + 4 * 3600 }) > now)
+        .collect();
+    out.sort_by_key(|g| g.start);
+    out.truncate(14);
+    out
 }
 
 pub fn channel(login: &str) -> Result<Channel, String> {
     let q = format!(
         "query($l:String!){{user(login:$l){{id login displayName description profileImageURL(width:150) bannerImageURL followers{{totalCount}} roles{{isPartner}} lastBroadcast{{startedAt}} stream{{{STREAM}}} \
-         channel{{socialMedias{{title url}}}} panels{{id ... on DefaultPanel{{title imageURL linkURL description}}}} \
-         archives:videos(first:60,sort:TIME,type:ARCHIVE){{edges{{node{{{VIDEO}}}}}}} highlights:videos(first:40,sort:TIME,type:HIGHLIGHT){{edges{{node{{{VIDEO}}}}}}}}}}}"
+         channel{{socialMedias{{title url}} schedule{{segments{{startAt endAt title isCancelled categories{{displayName slug}}}}}}}} panels{{id ... on DefaultPanel{{title imageURL linkURL description}}}} \
+         archives:videos(first:60,sort:TIME,type:ARCHIVE){{edges{{node{{{VIDEO}}}}}}} highlights:videos(first:40,sort:TIME,type:HIGHLIGHT){{edges{{node{{{VIDEO}}}}}}} \
+         uploads:videos(first:40,sort:TIME,type:UPLOAD){{edges{{node{{{VIDEO}}}}}}}}}}}"
     );
     let d = gql(&q, json!({ "l": login }))?;
     let u = d.get("user").filter(|u| !u.is_null()).ok_or("There's no such channel (or it's banned).")?;
@@ -355,6 +468,8 @@ pub fn channel(login: &str) -> Result<Channel, String> {
         last_live: u.pointer("/lastBroadcast/startedAt").and_then(Value::as_str).map(time).unwrap_or(0),
         videos: nodes(u.get("archives")).into_iter().map(video).collect(),
         highlights: nodes(u.get("highlights")).into_iter().map(video).collect(),
+        uploads: nodes(u.get("uploads")).into_iter().map(video).collect(),
+        schedule: schedule(u.pointer("/channel/schedule/segments"), chrono::Utc::now().timestamp()),
         panels: list(u.get("panels"))
             .iter()
             .map(|p| Panel { title: s(p, "title"), image: s(p, "imageURL"), link: s(p, "linkURL"), text: s(p, "description") })
@@ -378,13 +493,25 @@ impl Period {
     pub const ALL: [(Period, &'static str); 4] = [(Period::Day, "24 hours"), (Period::Week, "7 days"), (Period::Month, "30 days"), (Period::All, "All time")];
 }
 
+impl Period {
+    fn name(self) -> &'static str {
+        match self {
+            Period::Day => "LAST_DAY",
+            Period::Week => "LAST_WEEK",
+            Period::Month => "LAST_MONTH",
+            Period::All => "ALL_TIME",
+        }
+    }
+}
+
+/// A category's most watched clips in that time.
+pub fn category_clips(slug: &str, p: Period) -> Result<Vec<Clip>, String> {
+    let d = gql(&format!("query($s:String!){{game(slug:$s){{clips(first:100,criteria:{{period:{},sort:VIEWS_DESC}}){{edges{{node{{{CLIP}}}}}}}}}}}", p.name()), json!({ "s": slug }))?;
+    Ok(nodes(d.pointer("/game/clips")).into_iter().map(clip).collect())
+}
+
 pub fn clips(login: &str, p: Period) -> Result<Vec<Clip>, String> {
-    let period = match p {
-        Period::Day => "LAST_DAY",
-        Period::Week => "LAST_WEEK",
-        Period::Month => "LAST_MONTH",
-        Period::All => "ALL_TIME",
-    };
+    let period = p.name();
     let d = gql(&format!("query($l:String!){{user(login:$l){{clips(first:100,criteria:{{period:{period},sort:VIEWS_DESC}}){{edges{{node{{{CLIP}}}}}}}}}}}"), json!({ "l": login }))?;
     Ok(nodes(d.pointer("/user/clips")).into_iter().map(clip).collect())
 }
@@ -415,6 +542,13 @@ pub fn users(logins: &[String]) -> Result<Vec<(User, Option<Stream>)>, String> {
         }
     }
     Ok(out)
+}
+
+/// Someone in chat, for their card: who, when they joined Twitch (unix seconds), followers.
+pub fn person(login: &str) -> Result<(User, i64, u64), String> {
+    let d = gql(&format!("query($l:String!){{user(login:$l){{{USER} createdAt followers{{totalCount}}}}}}"), json!({ "l": login }))?;
+    let u = d.get("user").filter(|u| !u.is_null()).ok_or("There's no such account.")?;
+    Ok((user(u), time(&s(u, "createdAt")), u.pointer("/followers/totalCount").and_then(Value::as_u64).unwrap_or(0)))
 }
 
 pub fn video_info(id: &str) -> Result<Video, String> {
@@ -713,6 +847,11 @@ pub fn short(n: u64) -> String {
     }
 }
 
+/// "1 viewer", "12K viewers".
+pub fn viewers(n: u64) -> String {
+    format!("{} viewer{}", short(n), if n == 1 { "" } else { "s" })
+}
+
 pub fn ago(ts: i64) -> String {
     if ts == 0 {
         return String::new();
@@ -784,8 +923,23 @@ mod tests {
         let (streams, games) = browse().unwrap();
         println!("browse: {} streams, {} categories", streams.len(), games.len());
         assert!(!games.is_empty() && streams.len() > 40);
-        let c = category_page(&games[0].slug).unwrap();
-        println!("category {}: {} streams, {} clips", c.info.name, c.streams.len(), c.clips.len());
+        let c = category_page(&games[0].slug, false, "").unwrap();
+        println!("category {}: {} streams, {} clips, {} videos", c.info.name, c.streams.len(), c.clips.len(), c.videos.len());
+        assert!(!c.videos.is_empty());
+        let few = category_page(&games[0].slug, true, "FR").unwrap();
+        assert!(few.streams.len() > 2 && few.streams[0].viewers <= few.streams[1].viewers);
+        assert!(!tag_streams("Français", "FR").unwrap().is_empty());
+        assert!(!category_clips(&games[0].slug, Period::Month).unwrap().is_empty());
+        let tagged = tag_streams("English", "").unwrap();
+        println!("tag English: {} streams", tagged.len());
+        assert!(tagged.len() > 10);
+        let sched = channel("lirik").unwrap().schedule;
+        println!("lirik's schedule: {sched:?}");
+        let v = channel("gothamchess").unwrap();
+        println!("gothamchess: {} uploads, {} popular", v.uploads.len(), popular_videos("gothamchess").unwrap().len());
+        if let Some(rec) = v.videos.first() {
+            println!("chapters of {}: {:?}", rec.id, chapters(&rec.id).unwrap());
+        }
         let s = streams.first().or(c.streams.first()).unwrap().clone();
         println!("{s:?}");
         let ch = channel(&s.user.login).unwrap();
@@ -795,5 +949,8 @@ mod tests {
         println!("search: {} channels, {} categories", r.channels.len(), r.categories.len());
         println!("badges: {}", badges(&s.user.login).unwrap().len());
         println!("users: {:?}", users(&[s.user.login.clone()]).unwrap().len());
+        let (who, joined, followers) = person(&s.user.login).unwrap();
+        println!("person: {} joined {joined}, {followers} followers", who.name);
+        assert!(joined > 1_100_000_000);
     }
 }

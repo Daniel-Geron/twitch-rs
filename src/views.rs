@@ -1,12 +1,12 @@
 //! Drawing: the frame (top bar, sidebar), cards, and every page except the one you watch on
 //! (see `watch.rs`).
 
-use crate::app::{Act, App, CategoryState, ChannelState, ChannelTab, Load, Page, SearchState};
+use crate::app::{Act, App, CategoryState, CategoryTab, ChannelState, ChannelTab, Load, Page, SearchState, TagState};
 use crate::bidi;
 use crate::download::Item;
 use crate::store::{Animate, Deleted, ThemePref, Watched};
 use crate::theme::{self, Pal, bold, font, icon, icon_font};
-use crate::tw::{self, Category, Clip, Period, Stream, User, Video, ago, short};
+use crate::tw::{self, Category, Clip, Period, Stream, User, Video, ago, short, viewers};
 use crate::watch::clock;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
@@ -42,7 +42,7 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 2] = [
             ("/ or Ctrl+L", "Search"),
             ("Alt+← / Alt+→", "Back / forward a page"),
             ("Backspace", "Back"),
-            ("Home", "Back to the top"),
+            ("Home", "Top of the page, start of a video"),
             ("F5", "Refresh"),
             ("Ctrl+,", "Settings"),
             ("Esc", "Close what's open"),
@@ -115,6 +115,7 @@ impl App {
                 Page::Category(s) => self.category_page(&mut c, s, &mut acts),
                 Page::Channel(s) => self.channel_page(&mut c, s, &mut acts),
                 Page::Search(s) => self.search_page(&mut c, s, &mut acts),
+                Page::Tag(s) => self.tag_page(&mut c, s, &mut acts),
                 Page::Watch => self.watch_page(&mut c, &mut acts),
                 Page::History => self.history_page(&mut c, &mut acts),
                 Page::Downloads => self.downloads_page(&mut c, &mut acts),
@@ -174,7 +175,7 @@ impl App {
         let p = self.pal;
         let k = appear(ui, Id::new("keys-in"), 0.16);
         let mut close = shade(ui, "keys-shade", full);
-        const COL: f32 = 270.0;
+        const COL: f32 = 310.0;
         const W: f32 = COL * 2.0 + 30.0;
         egui::Area::new(Id::new("keys-panel")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 12.0 * (1.0 - k))).show(ui.ctx(), |ui| {
             ui.multiply_opacity(k);
@@ -405,16 +406,22 @@ impl App {
         if sresp.clicked() {
             self.search_focus = true;
         }
-        // followed channels that match, and recent searches
+        // followed channels (live ones first) and categories that match, and recent searches
         let mut rows: Vec<(Option<User>, String)> = vec![];
+        let live: Vec<String> = if focused { self.live_follows().into_iter().map(|s| s.user.login).collect() } else { vec![] };
         if focused {
             let q = self.search_text.trim().to_lowercase();
             if !q.is_empty() {
-                let all = self.lib.follows.iter().chain(self.me.data.iter().flat_map(|m| m.follows.iter()));
-                for u in all.filter(|u| u.login.contains(&q) || u.name.to_lowercase().contains(&q)) {
+                let mut all: Vec<&User> = self.lib.follows.iter().chain(self.me.data.iter().flat_map(|m| m.follows.iter())).filter(|u| u.login.contains(&q) || u.name.to_lowercase().contains(&q)).collect();
+                all.sort_by_key(|u| !live.contains(&u.login));
+                for u in all {
                     if rows.len() < 6 && !rows.iter().any(|r| r.0.as_ref().is_some_and(|x| x.login == u.login)) {
                         rows.push((Some(u.clone()), u.name.clone()));
                     }
+                }
+                // (a category: a "user" with no login, its slug where the picture goes)
+                for c in self.lib.categories.iter().filter(|c| c.name.to_lowercase().contains(&q)).take(3) {
+                    rows.push((Some(User { login: String::new(), id: c.slug.clone(), name: c.name.clone(), avatar: c.art.clone() }), c.name.clone()));
                 }
             }
             rows.extend(self.lib.searches.iter().filter(|s| s.to_lowercase().contains(&q) && s.to_lowercase() != q).take(6).map(|s| (None, s.clone())));
@@ -459,6 +466,7 @@ impl App {
         }
         if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             match self.suggest_sel.take().and_then(|i| rows.get(i).cloned()) {
+                Some((Some(u), _)) if u.login.is_empty() => acts.push(Act::Category(u.id)),
                 Some((Some(u), _)) => acts.push(Act::Channel(u.login)),
                 Some((None, text)) => acts.push(Act::Search(text)),
                 None if !self.search_text.trim().is_empty() => acts.push(Act::Search(self.search_text.clone())),
@@ -481,10 +489,25 @@ impl App {
                     }
                     let c = pos2(rr.left() + 22.0, rr.center().y);
                     match &user {
-                        Some(u) => self.avatar(ui, Rect::from_center_size(c, vec2(24.0, 24.0)), u),
+                        Some(u) if u.login.is_empty() => self.picture(ui, Rect::from_center_size(c, vec2(18.0, 24.0)), &u.avatar, 188, 3),
+                        Some(u) => {
+                            self.avatar(ui, Rect::from_center_size(c, vec2(24.0, 24.0)), u);
+                            if live.contains(&u.login) {
+                                ui.painter().circle_stroke(c, 13.5, Stroke::new(2.0, LIVE));
+                            }
+                        }
                         None => {
                             ui.painter().text(c, Align2::CENTER_CENTER, icon::HISTORY, icon_font(14.0), p.dim);
                         }
+                    }
+                    // what kind of row it is, at the right
+                    let kind = match &user {
+                        Some(u) if u.login.is_empty() => Some(("Category", p.dim)),
+                        Some(u) if live.contains(&u.login) => Some(("LIVE", LIVE)),
+                        _ => None,
+                    };
+                    if let Some((k, kc)) = kind {
+                        ui.painter().text(pos2(rr.right() - 16.0, rr.center().y), Align2::RIGHT_CENTER, k, bold(11.5), kc);
                     }
                     // recent searches can be taken off the list
                     let forget = Rect::from_center_size(pos2(rr.right() - 22.0, rr.center().y), vec2(28.0, 28.0));
@@ -499,6 +522,7 @@ impl App {
                     // a press (not click): the text box loses focus on mouse down
                     if resp.is_pointer_button_down_on() || resp.clicked() {
                         acts.push(match user {
+                            Some(u) if u.login.is_empty() => Act::Category(u.id),
                             Some(u) => Act::Channel(u.login),
                             None if over_forget => Act::ForgetSearch(text),
                             None => Act::Search(text),
@@ -525,7 +549,7 @@ impl App {
             for key in &order {
                 let (ic, label, on) = match *key {
                     "home" => (icon::HOME, "Home", matches!(page, Page::Home)),
-                    "browse" => (icon::GLOBE, "Browse", matches!(page, Page::Browse | Page::Category(_))),
+                    "browse" => (icon::GLOBE, "Browse", matches!(page, Page::Browse | Page::Category(_) | Page::Tag(_))),
                     "history" => (icon::HISTORY, "Continue watching", matches!(page, Page::History)),
                     "downloads" => (icon::DOWNLOAD, "Downloads", matches!(page, Page::Downloads)),
                     _ => (icon::SETTINGS, "Settings", matches!(page, Page::Settings)),
@@ -546,7 +570,8 @@ impl App {
                 if resp.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
-                if resp.clicked() && on {
+                // (a category or tag page lights up Browse, but Browse itself isn't open)
+                if resp.clicked() && on && !matches!(page, Page::Category(_) | Page::Tag(_)) {
                     // the page that's open: back to its top
                     ui.data_mut(|d| d.insert_temp(Id::new("scroll-top"), true));
                 } else if resp.clicked() {
@@ -824,7 +849,7 @@ impl App {
         }
         let b = badge(ui, pic.left_top() + vec2(8.0, 8.0), Align2::LEFT_TOP, if s.rerun { "RERUN" } else { "LIVE" }, if s.rerun { theme::hex(0x555555) } else { LIVE });
         if !self.settings.hide_viewers {
-            badge(ui, pic.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &format!("{} viewers", short(s.viewers)), Color32::from_black_alpha(190));
+            badge(ui, pic.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &viewers(s.viewers), Color32::from_black_alpha(190));
         }
         if h > 0.3 && s.started > 0 {
             let up = (chrono::Utc::now().timestamp() - s.started).max(0) as f64;
@@ -866,6 +891,9 @@ impl App {
             if ui.button(format!("{}   From the start", icon::REWIND)).clicked() {
                 acts.push(Act::Video(v.clone(), Some(0.0)));
             }
+            if !v.user.login.is_empty() && ui.button(format!("{}   Open channel", icon::PEOPLE)).clicked() {
+                acts.push(Act::Channel(v.user.login.clone()));
+            }
             if ui.button(format!("{}   Copy link", icon::LINK)).clicked() {
                 acts.push(Act::Copy(format!("https://www.twitch.tv/videos/{}", v.id), "Link copied"));
             }
@@ -904,11 +932,22 @@ impl App {
             ui.painter().rect_stroke(pic, 12.0, Stroke::new(2.0, self.pal.accent.gamma_multiply(h)), StrokeKind::Outside);
         }
         badge(ui, pic.right_bottom() + vec2(-8.0, -8.0), Align2::RIGHT_BOTTOM, &clock(c.secs), Color32::from_black_alpha(190));
-        let last = format!("{} views, {}, clipped by {}", short(c.views), ago(c.created), c.curator);
+        let mut last = format!("{} views, {}", short(c.views), ago(c.created));
+        if !c.curator.is_empty() {
+            last += &format!(", clipped by {}", c.curator);
+        }
         let cap = Rect::from_min_max(pos2(r.left(), pic.bottom() + 10.0), r.max);
         self.plain_caption(ui, cap, &c.title, &c.user, &last, acts);
         resp.context_menu(|ui| {
             ui.set_min_width(200.0);
+            if let Some((id, at)) = &c.vod {
+                if ui.button(format!("{}   Watch the whole broadcast", icon::PLAY)).on_hover_text("From the clipped moment").clicked() {
+                    acts.push(Act::Open(tw::Link::Video(id.clone(), *at)));
+                }
+            }
+            if !c.user.login.is_empty() && ui.button(format!("{}   Open channel", icon::PEOPLE)).clicked() {
+                acts.push(Act::Channel(c.user.login.clone()));
+            }
             if ui.button(format!("{}   Copy link", icon::LINK)).clicked() {
                 acts.push(Act::Copy(format!("https://clips.twitch.tv/{}", c.slug), "Link copied"));
             }
@@ -931,10 +970,17 @@ impl App {
             ui.painter().rect_stroke(pic, 10.0, Stroke::new(2.0, p.accent.gamma_multiply(h)), StrokeKind::Outside);
         }
         line_at(ui, pos2(r.left(), pic.bottom() + 7.0), &c.name, bold(14.0), p.text, r.width());
-        if !self.settings.hide_viewers {
-            line_at(ui, pos2(r.left(), pic.bottom() + 26.0), &format!("{} viewers", short(c.viewers)), font(12.5), p.dim, r.width());
+        if !self.settings.hide_viewers && c.viewers > 0 {
+            line_at(ui, pos2(r.left(), pic.bottom() + 26.0), &viewers(c.viewers), font(12.5), p.dim, r.width());
         }
         resp.context_menu(|ui| {
+            if self.lib.follows_category(&c.slug) {
+                if ui.button(format!("{}   Unfollow", icon::HEART)).clicked() {
+                    acts.push(Act::UnfollowCategory(c.slug.clone()));
+                }
+            } else if ui.button(format!("{}   Follow", icon::HEART)).clicked() {
+                acts.push(Act::FollowCategory(Category { viewers: 0, ..c.clone() }));
+            }
             if ui.button(format!("{}   Hide {}", icon::HIDE, c.name)).clicked() {
                 acts.push(Act::HideCategory(c.name.clone()));
             }
@@ -1040,11 +1086,28 @@ impl App {
                 grid(ui, live.len(), 300.0, |w| w * 9.0 / 16.0 + 92.0, |ui, r, i| self.stream_card(ui, r, live[i], acts));
             } else if self.lib.follows.is_empty() && !crate::auth::signed_in() {
                 self.welcome(ui, acts);
+            } else if self.local_live.data.is_some() || self.me.data.is_some() {
+                // (once it's known): say so, rather than leave it to be guessed
+                let n = self.offline_follows().len();
+                ui.label(egui::RichText::new(format!("None of the {n} channel{} you follow {} live right now.", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" })).font(font(14.5)).color(p.dim));
+                ui.add_space(14.0);
             }
             let going: Vec<Watched> = self.lib.watched.iter().filter(|w| w.at > 0.0).take(4).cloned().collect();
             if !going.is_empty() {
                 title(ui, p, "Continue watching");
                 self.watched_grid(ui, &going, acts);
+            }
+            if !self.lib.categories.is_empty() {
+                title(ui, p, "Your categories");
+                // (how many watch, when they're among the most watched)
+                let known = self.browse.data.as_ref().map(|b| &b.1);
+                let list: Vec<Category> = self
+                    .lib
+                    .categories
+                    .iter()
+                    .map(|c| Category { viewers: known.and_then(|k| k.iter().find(|k| k.slug == c.slug)).map_or(0, |k| k.viewers), ..c.clone() })
+                    .collect();
+                self.category_row(ui, &list, acts);
             }
             title(ui, p, "Popular now");
             let b = std::mem::take(&mut self.browse);
@@ -1128,36 +1191,162 @@ impl App {
             let Some(c) = &s.data.data else { return };
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 128.0), Sense::hover());
             self.picture(ui, Rect::from_min_size(r.min, vec2(96.0, 128.0)), &c.info.art, 188, 10);
+            let r = Rect::from_min_max(pos2(r.left(), r.top() - 8.0), r.max);
             let x = r.left() + 116.0;
             line_at(ui, pos2(x, r.top() + 18.0), &c.info.name, bold(28.0), p.text, r.right() - x);
-            let mut facts = vec![format!("{} viewers", short(c.info.viewers)), format!("{} followers", short(c.followers))];
+            let mut facts = vec![viewers(c.info.viewers), format!("{} followers", short(c.followers))];
             facts.extend(c.info.tags.iter().cloned());
             line_at(ui, pos2(x, r.top() + 60.0), &facts.join("  •  "), font(14.0), p.dim, r.right() - x);
+            let on = self.lib.follows_category(&c.info.slug);
+            if self.heart_button(ui, Rect::from_min_size(pos2(x, r.top() + 88.0), vec2(112.0, 34.0)), on, ("cat", &c.info.slug), if on { "Stop following in this app" } else { "Follow in this app: it shows on Home" }) {
+                acts.push(if on { Act::UnfollowCategory(c.info.slug.clone()) } else { Act::FollowCategory(Category { viewers: 0, ..c.info.clone() }) });
+            }
             ui.add_space(14.0);
+            let mut reload = false;
             ui.horizontal(|ui| {
-                if chip(ui, "Live channels", !s.clips, p).clicked() {
-                    s.clips = false;
+                for (t, label) in [(CategoryTab::Live, "Live channels"), (CategoryTab::Videos, "Popular videos"), (CategoryTab::Clips, "Clips")] {
+                    if chip(ui, label, s.tab == t, p).clicked() {
+                        s.tab = t;
+                    }
                 }
-                if chip(ui, "Clips of the week", s.clips, p).clicked() {
-                    s.clips = true;
+                self.filter_box(ui, match s.tab {
+                    CategoryTab::Live => "Find a channel",
+                    CategoryTab::Videos => "Find a video",
+                    CategoryTab::Clips => "Find a clip",
+                });
+            });
+            if s.tab == CategoryTab::Live {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (fewest, label) in [(false, "Most viewers"), (true, "Fewest viewers")] {
+                        if chip(ui, label, s.fewest == fewest, p).clicked() && s.fewest != fewest {
+                            s.fewest = fewest;
+                            reload = true;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    reload |= self.language_picker(ui);
+                });
+            }
+            ui.add_space(14.0);
+            match s.tab {
+                CategoryTab::Clips => {
+                    let mut to = None;
+                    ui.horizontal(|ui| {
+                        for (v, label) in Period::ALL {
+                            if chip(ui, label, s.period == v, p).clicked() && s.period != v {
+                                to = Some(v);
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+                    // the week's come with the page; other times are asked for
+                    let all: Option<&[Clip]> = if s.period == Period::Week { Some(&c.clips) } else if self.ready(ui, &s.clips, acts) { s.clips.data.as_deref() } else { None };
+                    if let Some(all) = all {
+                        let list: Vec<Clip> = all.iter().filter(|k| self.found(&[&k.title, &k.user.name, &k.user.login])).cloned().collect();
+                        self.clips(ui, &list, acts);
+                        if all.is_empty() {
+                            centered_note(ui, p, icon::CAMERA, "No clips", "Nobody clipped this category in that time.");
+                        } else if list.is_empty() {
+                            self.nothing_found(ui);
+                        }
+                    }
+                    if let Some(v) = to {
+                        s.period = v;
+                        s.clips = Load::default();
+                    }
                 }
-                self.filter_box(ui, if s.clips { "Find a clip" } else { "Find a channel" });
+                CategoryTab::Videos => {
+                    let list: Vec<Video> = c.videos.iter().filter(|v| self.found(&[&v.title, &v.user.name, &v.user.login])).cloned().collect();
+                    self.videos(ui, &list, acts);
+                    if c.videos.is_empty() {
+                        centered_note(ui, p, icon::PLAY, "No videos", "Nobody's videos of this category were watched this week.");
+                    } else if list.is_empty() {
+                        self.nothing_found(ui);
+                    }
+                }
+                CategoryTab::Live => {
+                    let list = self.found_streams(&c.streams);
+                    self.streams(ui, &list, acts);
+                    if c.streams.is_empty() {
+                        let why = if self.settings.stream_lang.is_empty() { "No channel is streaming this category now." } else { "No channel in this language is streaming this category now." };
+                    centered_note(ui, p, icon::PLAY, "Nobody's live", why);
+                    } else if list.is_empty() {
+                        self.nothing_found(ui);
+                    }
+                }
+            }
+            if reload {
+                // the page stays as it is until the new list comes
+                s.data.at = None;
+            }
+        });
+    }
+
+    /// Live channels with a tag.
+    fn tag_page(&mut self, ui: &mut Ui, s: &mut TagState, acts: &mut Vec<Act>) {
+        let p = self.pal;
+        page(ui, &format!("tag {}", s.tag), |ui| {
+            title(ui, p, &s.tag);
+            let mut reload = false;
+            ui.horizontal(|ui| {
+                reload = self.language_picker(ui);
+                self.filter_box(ui, "Find a channel");
             });
             ui.add_space(14.0);
-            if s.clips {
-                let list: Vec<Clip> = c.clips.iter().filter(|k| self.found(&[&k.title, &k.user.name, &k.user.login])).cloned().collect();
-                self.clips(ui, &list, acts);
-                if list.is_empty() && !c.clips.is_empty() {
-                    self.nothing_found(ui);
-                }
-            } else {
-                let list = self.found_streams(&c.streams);
+            if self.ready(ui, &s.data, acts) {
+                let all = s.data.data.as_deref().unwrap_or(&[]);
+                let list = self.found_streams(all);
                 self.streams(ui, &list, acts);
-                if list.is_empty() && !c.streams.is_empty() {
+                if all.is_empty() {
+                    centered_note(ui, p, icon::PLAY, "Nobody's live", "No channel with this tag is streaming now.");
+                } else if list.is_empty() {
                     self.nothing_found(ui);
                 }
             }
+            if reload {
+                s.data.at = None;
+            }
         });
+    }
+
+    /// Which language the channels on category and tag pages speak. True when it changed.
+    fn language_picker(&mut self, ui: &mut Ui) -> bool {
+        let before = self.settings.stream_lang.clone();
+        let name = tw::LANGUAGES.iter().find(|l| l.0 == before).map_or("Any language", |l| l.1);
+        egui::ComboBox::from_id_salt("stream-lang").selected_text(name).height(400.0).show_ui(ui, |ui| {
+            for (code, label) in tw::LANGUAGES {
+                ui.selectable_value(&mut self.settings.stream_lang, code.to_string(), label);
+            }
+        });
+        let changed = self.settings.stream_lang != before;
+        self.settings_dirty |= changed;
+        changed
+    }
+
+    /// One row of categories, as many as fit; the rest come on Browse.
+    fn category_row(&mut self, ui: &mut Ui, list: &[Category], acts: &mut Vec<Act>) {
+        let w = ui.available_width();
+        let n = ((w + 16.0) / 136.0).floor().max(1.0) as usize;
+        let (r, _) = ui.allocate_exact_size(vec2(w, 120.0 * 4.0 / 3.0 + 60.0), Sense::hover());
+        for (i, c) in list.iter().take(n).enumerate() {
+            self.category_card(ui, Rect::from_min_size(r.min + vec2(i as f32 * 136.0, 0.0), vec2(120.0, r.height())), c, acts);
+        }
+        ui.add_space(8.0);
+    }
+
+    /// A Follow / Following button with a heart. True when clicked.
+    fn heart_button(&mut self, ui: &mut Ui, r: Rect, on: bool, salt: impl std::hash::Hash + std::fmt::Debug, tip: &str) -> bool {
+        let p = self.pal;
+        let resp = ui.interact(r, ui.id().with(("heart", salt)), Sense::click()).on_hover_cursor(HAND);
+        let h = hover_fade(ui, resp.id, resp.hovered());
+        let (bg, fg) = if on { (lerp_color(p.surface, p.line, h), p.text) } else { (lerp_color(p.accent, Color32::WHITE, 0.12 * h), Color32::WHITE) };
+        ui.painter().rect_filled(r, r.height() / 2.0, bg);
+        let label = if on { "Following" } else { "Follow" };
+        let w = text_w(ui, label, bold(13.5)) + 20.0;
+        ui.painter().text(pos2(r.center().x - w / 2.0 + 6.0, r.center().y + 0.5), Align2::CENTER_CENTER, if on { icon::HEART_ON } else { icon::HEART }, icon_font(13.0), if on { p.accent } else { fg });
+        ui.painter().text(pos2(r.center().x - w / 2.0 + 20.0, r.center().y), Align2::LEFT_CENTER, label, bold(13.5), fg);
+        resp.on_hover_text(tip).clicked()
     }
 
     fn search_page(&mut self, ui: &mut Ui, s: &mut SearchState, acts: &mut Vec<Act>) {
@@ -1173,13 +1362,7 @@ impl App {
             }
             if !found.categories.is_empty() {
                 title(ui, p, "Categories");
-                // one row of them
-                let w = ui.available_width();
-                let n = ((w + 16.0) / 136.0).floor().max(1.0) as usize;
-                let (r, _) = ui.allocate_exact_size(vec2(w, 120.0 * 4.0 / 3.0 + 60.0), Sense::hover());
-                for (i, c) in found.categories.iter().take(n).enumerate() {
-                    self.category_card(ui, Rect::from_min_size(r.min + vec2(i as f32 * 136.0, 0.0), vec2(120.0, r.height())), c, acts);
-                }
+                self.category_row(ui, &found.categories, acts);
             }
             title(ui, p, "Channels");
             for (u, followers, live) in &found.channels {
@@ -1205,7 +1388,7 @@ impl App {
                 match live {
                     Some(l) => {
                         line_at(ui, pos2(x, r.top() + 35.0), &l.title, font(13.5), p.text, w);
-                        line_at(ui, pos2(x, r.top() + 55.0), &format!("{}  •  {} viewers", l.game, short(l.viewers)), font(13.0), p.dim, w);
+                        line_at(ui, pos2(x, r.top() + 55.0), &format!("{}  •  {}", l.game, viewers(l.viewers)), font(13.0), p.dim, w);
                     }
                     None => {
                         line_at(ui, pos2(x, r.top() + 36.0), &format!("Offline  •  {} followers", short(*followers)), font(13.0), p.dim, w);
@@ -1275,15 +1458,23 @@ impl App {
                 ui.painter().text(pos2(nr.right() + 8.0, nr.center().y + 2.0), Align2::LEFT_CENTER, icon::CHECK, icon_font(13.0), p.accent);
             }
             let state = match &c.live {
-                Some(l) => format!("Live with {} viewers", short(l.viewers)),
+                Some(l) => format!("Live with {}", viewers(l.viewers)),
                 None if c.last_live > 0 => format!("Last live {}", ago(c.last_live)),
                 None => "Offline".into(),
+            };
+            let soon = c.schedule.iter().find(|g| g.start > chrono::Utc::now().timestamp());
+            let state = match soon.filter(|_| c.live.is_none()) {
+                Some(g) => format!("{state}  •  next stream {}", when(g.start)),
+                None => state,
             };
             line_at(ui, pos2(x, r.top() + 52.0), &format!("{} followers  •  {state}", short(c.followers)), font(14.0), p.dim, r.right() - x - 130.0);
             self.follow_button(ui, Rect::from_center_size(pos2(r.right() - 58.0, r.center().y), vec2(112.0, 36.0)), &c.user, false, acts);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                for (t, label) in [(ChannelTab::Home, "Home"), (ChannelTab::Videos, "Videos"), (ChannelTab::Clips, "Clips"), (ChannelTab::About, "About")] {
+                for (t, label) in [(ChannelTab::Home, "Home"), (ChannelTab::Videos, "Videos"), (ChannelTab::Clips, "Clips"), (ChannelTab::Schedule, "Schedule"), (ChannelTab::About, "About")] {
+                    if t == ChannelTab::Schedule && c.schedule.is_empty() {
+                        continue;
+                    }
                     if chip(ui, label, s.tab == t, p).clicked() {
                         s.tab = t;
                     }
@@ -1314,18 +1505,33 @@ impl App {
                     }
                 }
                 ChannelTab::Videos => {
-                    if c.videos.is_empty() && c.highlights.is_empty() {
+                    let none = c.videos.is_empty() && c.highlights.is_empty() && c.uploads.is_empty();
+                    if none {
                         centered_note(ui, p, icon::PLAY, "No videos", "This channel keeps no recordings of its streams.");
+                    } else {
+                        ui.horizontal(|ui| {
+                            for (popular, label) in [(false, "Newest"), (true, "Most viewed")] {
+                                if chip(ui, label, s.popular == popular, p).clicked() {
+                                    s.popular = popular;
+                                }
+                            }
+                        });
+                        ui.add_space(12.0);
                     }
-                    if !c.videos.is_empty() {
-                        title(ui, p, "Broadcasts");
-                        self.videos(ui, &c.videos, acts);
-                    }
-                    if !c.highlights.is_empty() {
-                        title(ui, p, "Highlights");
-                        self.videos(ui, &c.highlights, acts);
+                    if s.popular && !none {
+                        if self.ready(ui, &s.popular_list, acts) {
+                            self.videos(ui, s.popular_list.data.as_deref().unwrap_or(&[]), acts);
+                        }
+                    } else {
+                        for (name, list) in [("Broadcasts", &c.videos), ("Highlights", &c.highlights), ("Uploads", &c.uploads)] {
+                            if !list.is_empty() {
+                                title(ui, p, name);
+                                self.videos(ui, list, acts);
+                            }
+                        }
                     }
                 }
+                ChannelTab::Schedule => self.schedule(ui, c, acts),
                 ChannelTab::Clips => {
                     let mut to = None;
                     ui.horizontal(|ui| {
@@ -1351,6 +1557,46 @@ impl App {
                 ChannelTab::About => self.about(ui, c, acts),
             }
         });
+    }
+
+    /// The streams to come, one row each.
+    fn schedule(&mut self, ui: &mut Ui, c: &tw::Channel, acts: &mut Vec<Act>) {
+        let p = self.pal;
+        let now = chrono::Utc::now().timestamp();
+        let w = ui.available_width().min(760.0);
+        for (i, g) in c.schedule.iter().enumerate() {
+            let (r, _) = ui.allocate_exact_size(vec2(w, 64.0), Sense::hover());
+            if i > 0 {
+                ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, p.line));
+            }
+            let local = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local));
+            let Some(start) = local(g.start) else { continue };
+            let on_now = g.start <= now;
+            ui.painter().text(pos2(r.left(), r.top() + 20.0), Align2::LEFT_CENTER, start.format("%a").to_string().to_uppercase(), bold(12.5), if on_now { LIVE } else { p.accent });
+            ui.painter().text(pos2(r.left(), r.top() + 42.0), Align2::LEFT_CENTER, start.format("%b %-d").to_string(), bold(15.0), p.text);
+            let x = r.left() + 90.0;
+            let mut hours = start.format("%H:%M").to_string();
+            if let Some(end) = local(g.end).filter(|_| g.end > 0) {
+                hours += &format!(" – {}", end.format("%H:%M"));
+            }
+            if on_now {
+                hours += if c.live.is_some() { "  •  live now" } else { "  •  should be on now" };
+            }
+            let title = if g.title.is_empty() { "Stream" } else { &g.title };
+            line_at(ui, pos2(x, r.top() + 12.0), title, bold(15.0), p.text, r.right() - x);
+            let hr = line_at(ui, pos2(x, r.top() + 36.0), &hours, font(13.5), p.dim, r.right() - x);
+            if !g.game.is_empty() {
+                let gx = hr.right() + 8.0;
+                let gr = line_at(ui, pos2(gx, r.top() + 36.0), &format!("•  {}", g.game), font(13.5), p.link, r.right() - gx);
+                let resp = ui.interact(gr, ui.id().with(("seg", i)), Sense::click()).on_hover_cursor(HAND);
+                if resp.clicked() && !g.game_slug.is_empty() {
+                    acts.push(Act::Category(g.game_slug.clone()));
+                }
+            }
+        }
+        ui.add_space(8.0);
+        line_at(ui, ui.cursor().min, "Times are in your time zone.", font(12.5), p.dim, w);
+        ui.add_space(24.0);
     }
 
     /// The channel's description, links and panels.
@@ -1604,6 +1850,13 @@ impl App {
             self.sign_in_button(ui, acts);
         }
         ui.add_space(14.0);
+        let n = self.lib.searches.len();
+        row(ui, p, "Recent searches", &if n == 0 { "None kept.".to_string() } else { format!("{n} kept, for the suggestions under the search box.") }, |ui| {
+            if ui.add_enabled(n > 0, egui::Button::new("Clear")).clicked() {
+                acts.push(Act::ForgetSearches);
+            }
+        });
+        ui.add_space(14.0);
         ui.label(egui::RichText::new("The session is copied from Firefox, stays on this PC, and is only sent to Twitch. Following, channel points and subscribing stay on twitch.tv: it doesn't let other apps do those.").color(p.dim));
     }
 
@@ -1631,6 +1884,22 @@ impl App {
 // ------------------------------------------------------------------ helpers
 
 /// A live preview's address, asked for again every few minutes (it changes behind its URL).
+/// When a scheduled stream starts, said the short way: "today at 19:00", "Fri at 19:00".
+fn when(t: i64) -> String {
+    use chrono::{Datelike, Local};
+    let Some(at) = chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&Local)) else { return String::new() };
+    let today = Local::now().date_naive();
+    let days = (at.date_naive() - today).num_days();
+    let hm = at.format("%H:%M");
+    match days {
+        ..=0 => format!("today at {hm}"),
+        1 => format!("tomorrow at {hm}"),
+        2..=6 => format!("{} at {hm}", at.format("%a")),
+        _ if at.year() == today.year() => at.format("%b %-d").to_string(),
+        _ => at.format("%b %-d, %Y").to_string(),
+    }
+}
+
 pub fn fresh(thumb: &str) -> String {
     if thumb.contains("previews-ttv") { format!("{thumb}#{}", chrono::Utc::now().timestamp() / 240) } else { thumb.to_string() }
 }

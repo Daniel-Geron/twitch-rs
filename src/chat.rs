@@ -392,6 +392,8 @@ pub struct Chat {
     /// the user card: login and name, and what's known about them
     pub card: Option<(String, String)>,
     pub card_info: Option<tw::User>,
+    /// when they joined Twitch, and their followers
+    pub card_since: Option<(i64, u64)>,
     /// the `:` menu's chosen row
     pub pick: usize,
     /// Tab completion going on: where the word starts, what it can be, which one it is

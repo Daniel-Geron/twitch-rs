@@ -356,6 +356,13 @@ impl App {
         let drag_t = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.drag_stopped() || resp.clicked()).map(|pp| ((pp.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur);
         let shown = drag_t.unwrap_or(st.time);
         ui.painter().rect_filled(Rect::from_min_max(track.min, pos2(x_of(shown), track.bottom())), 2.0, p.accent);
+        // a recording's chapters: small gaps in the track where each starts
+        let chapters = if st.live { vec![] } else { self.now.as_ref().map(|n| n.chapters.clone()).unwrap_or_default() };
+        let gap = if dark { Color32::from_black_alpha(200) } else { Color32::WHITE };
+        for c in chapters.iter().skip(1) {
+            let x = x_of(c.start);
+            ui.painter().rect_filled(Rect::from_min_max(pos2(x - 1.0, track.top()), pos2(x + 1.0, track.bottom())), 0.0, gap);
+        }
         if grow > 0.01 {
             let press = if resp.dragged() { 1.15 } else { 1.0 };
             ui.painter().circle_filled(pos2(x_of(shown), track.center().y), 7.0 * grow * press, p.accent);
@@ -363,6 +370,9 @@ impl App {
         if let Some(hp) = resp.hover_pos().filter(|_| st.duration > 0.0) {
             let t = ((hp.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
             let mut tip = clock(t);
+            if let Some(c) = chapters.iter().rev().find(|c| c.start <= t) {
+                tip = format!("{}  •  {tip}", c.name);
+            }
             if st.live {
                 tip = if !st.rewinds { "This stream can't be rewound".into() } else if t > dur - 30.0 { "Live".into() } else { format!("{tip}  (−{})", clock(dur - t)) };
             }
@@ -610,6 +620,7 @@ impl App {
         let (user, title, game, slug, tags, url) = (n.user.clone(), n.title.clone(), n.game.clone(), n.game_slug.clone(), n.tags.clone(), n.url());
         let (live, behind, started, viewers) = (n.live, n.behind(), n.started, n.viewers);
         let (video, clip) = (n.video.clone(), n.clip.clone());
+        let chapters = n.chapters.clone();
         let file = n.file().map(std::path::PathBuf::from);
         let uptime = n.uptime();
         // a live stream: the recording of it so far
@@ -664,7 +675,7 @@ impl App {
         let mut facts = vec![];
         if live {
             if !self.settings.hide_viewers {
-                facts.push(format!("{} viewers", short(viewers)));
+                facts.push(tw::viewers(viewers));
             }
             if self.settings.stats && started > 0 {
                 facts.push(format!("live for {}", clock(uptime)));
@@ -698,9 +709,13 @@ impl App {
             }
             for t in &tags {
                 let g = ui.painter().layout_no_wrap(t.clone(), font(12.5), p.dim);
-                let (tr, _) = ui.allocate_exact_size(g.size() + vec2(18.0, 7.0), Sense::hover());
-                ui.painter().rect_filled(tr, tr.height() / 2.0, p.surface);
+                let (tr, resp) = ui.allocate_exact_size(g.size() + vec2(18.0, 7.0), Sense::click());
+                let h = crate::views::hover_fade(ui, resp.id, resp.hovered());
+                ui.painter().rect_filled(tr, tr.height() / 2.0, crate::views::lerp_color(p.surface, p.line, h));
                 ui.painter().galley(tr.min + vec2(9.0, 3.5), g, p.dim);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Live channels with this tag").clicked() {
+                    acts.push(Act::Tag(t.clone()));
+                }
             }
             if let Some((id, at)) = clip.as_ref().and_then(|c| c.vod.clone()) {
                 if ui.button(format!("{}  Watch the whole broadcast", icon::PLAY)).clicked() {
@@ -708,6 +723,18 @@ impl App {
                 }
             }
         });
+        if !chapters.is_empty() {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Chapters").font(bold(15.0)).color(p.text));
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                for c in &chapters {
+                    if ui.button(format!("{}   {}", clock(c.start), c.name)).on_hover_text(format!("{} long", clock(c.secs))).clicked() {
+                        acts.push(Act::Seek(c.start));
+                    }
+                }
+            });
+        }
         ui.add_space(16.0);
         if let Some(c) = &data.data {
             ui.painter().hline(r.x_range(), ui.cursor().top(), Stroke::new(1.0, p.line));
@@ -823,9 +850,7 @@ impl App {
                 c.card = Some((m.login.clone(), m.name.clone()));
             }
             if ui.button(format!("{}   Ignore {}", icon::HIDE, m.name)).clicked() {
-                c.lines.retain(|l| l.msg.login != m.login);
-                self.settings.ignored.push(m.login.clone());
-                self.settings_dirty = true;
+                acts.push(Act::Ignore(m.login.clone(), m.name.clone()));
             }
         });
         if resp.clicked() {
@@ -1190,7 +1215,11 @@ impl App {
             c.card_info = Some(tw::User { login: login.clone(), name: name.clone(), ..Default::default() });
             let l = login.clone();
             let fallback = c.card_info.clone().unwrap_or_default();
-            spawn(&self.tx, &self.wake, move || Msg::Card(tw::users(&[l]).ok().and_then(|mut v| v.pop()).map_or(fallback, |u| u.0)));
+            c.card_since = None;
+            spawn(&self.tx, &self.wake, move || match tw::person(&l) {
+                Ok((u, joined, followers)) => Msg::Card(u, Some((joined, followers))),
+                Err(_) => Msg::Card(fallback, None),
+            });
         }
         let user = c.card_info.clone().unwrap_or_default();
         let said: Vec<String> = c.lines.iter().rev().filter(|l| l.msg.login == login && !l.msg.text.is_empty()).take(6).map(|l| l.msg.text.clone()).collect();
@@ -1205,7 +1234,13 @@ impl App {
                 let (hr, _) = ui.allocate_exact_size(vec2(w - 26.0, 46.0), Sense::hover());
                 self.avatar(ui, Rect::from_min_size(hr.min, vec2(46.0, 46.0)), &user);
                 line_at(ui, hr.min + vec2(58.0, 3.0), if user.name.is_empty() { &name } else { &user.name }, bold(16.0), p.text, hr.width() - 90.0);
-                line_at(ui, hr.min + vec2(58.0, 25.0), &format!("twitch.tv/{login}"), font(12.5), p.dim, hr.width() - 90.0);
+                let mut about = format!("twitch.tv/{login}");
+                if let Some((joined, followers)) = c.card_since {
+                    if let Some(d) = chrono::DateTime::from_timestamp(joined, 0).filter(|_| joined > 0) {
+                        about = format!("Joined {}  •  {}", d.format("%b %Y"), if followers == 1 { "1 follower".into() } else { format!("{} followers", short(followers)) });
+                    }
+                }
+                line_at(ui, hr.min + vec2(58.0, 25.0), &about, font(12.5), p.dim, hr.width() - 90.0);
                 if icon_button(ui, Rect::from_center_size(pos2(hr.right() - 12.0, hr.top() + 12.0), vec2(26.0, 26.0)), icon::CLOSE, 10.0, p, "").clicked() {
                     close = true;
                 }
@@ -1221,9 +1256,7 @@ impl App {
                         close = true;
                     }
                     if ui.button("Ignore").on_hover_text("Their messages don't show. Undo it in Settings, Chat").clicked() {
-                        c.lines.retain(|l| l.msg.login != login);
-                        self.settings.ignored.push(login.clone());
-                        self.settings_dirty = true;
+                        acts.push(Act::Ignore(login.clone(), if user.name.is_empty() { name.clone() } else { user.name.clone() }));
                         close = true;
                     }
                 });

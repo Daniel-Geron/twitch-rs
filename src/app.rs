@@ -13,7 +13,7 @@ use crate::irc;
 use crate::player::{Options, Player, Source, Wake};
 use crate::store::{self, Library, Settings, ThemePref, Watched};
 use crate::theme::{self, Pal};
-use crate::tw::{self, Category, CategoryPage, Channel, Clip, Link, Me, Period, Replayed, Results, Storyboard, Stream, User, Video};
+use crate::tw::{self, Category, CategoryPage, Channel, Chapter, Clip, Link, Me, Period, Replayed, Results, Storyboard, Stream, User, Video};
 use egui::Key;
 use serde_json::json;
 use std::collections::HashMap;
@@ -67,6 +67,7 @@ pub enum ChannelTab {
     Home,
     Videos,
     Clips,
+    Schedule,
     About,
 }
 
@@ -76,12 +77,40 @@ pub struct ChannelState {
     pub data: Load<Channel>,
     pub period: Period,
     pub clips: Load<Vec<Clip>>,
+    /// Videos: the most watched first
+    pub popular: bool,
+    pub popular_list: Load<Vec<Video>>,
+}
+
+impl ChannelState {
+    pub fn new(login: String) -> ChannelState {
+        ChannelState { login, tab: ChannelTab::Home, data: Load::default(), period: Period::Week, clips: Load::default(), popular: false, popular_list: Load::default() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CategoryTab {
+    #[default]
+    Live,
+    Videos,
+    Clips,
 }
 
 pub struct CategoryState {
     pub slug: String,
-    pub clips: bool,
+    pub tab: CategoryTab,
+    /// the channels with the fewest viewers first
+    pub fewest: bool,
     pub data: Load<CategoryPage>,
+    /// clips of another time than the week's (which come with the page)
+    pub period: Period,
+    pub clips: Load<Vec<Clip>>,
+}
+
+/// Live channels with a tag.
+pub struct TagState {
+    pub tag: String,
+    pub data: Load<Vec<Stream>>,
 }
 
 pub struct SearchState {
@@ -95,6 +124,7 @@ pub enum Page {
     Category(CategoryState),
     Channel(Box<ChannelState>),
     Search(SearchState),
+    Tag(TagState),
     Watch,
     History,
     Downloads,
@@ -110,6 +140,7 @@ impl Page {
             Page::Category(c) => format!("cat {}", c.slug),
             Page::Channel(c) => format!("ch {}", c.login),
             Page::Search(s) => format!("s {}", s.query),
+            Page::Tag(t) => format!("tag {}", t.tag),
             Page::Watch => "watch".into(),
             Page::History => "history".into(),
             Page::Downloads => "downloads".into(),
@@ -137,6 +168,8 @@ pub struct Now {
     pub video: Option<Video>,
     pub clip: Option<Clip>,
     pub storyboard: Option<Arc<Storyboard>>,
+    /// a recording's parts, by category
+    pub chapters: Vec<Chapter>,
     pub channel: Load<Channel>,
     pub refreshed: Instant,
     pub last_save: Instant,
@@ -192,6 +225,12 @@ pub enum Msg {
     Channel(String, Result<Channel, String>),
     Clips(String, Period, Result<Vec<Clip>, String>),
     Search(String, Result<Results, String>),
+    Tag(String, Result<Vec<Stream>, String>),
+    /// a channel opened by its name: its stream, when it's live
+    Opened(String, Option<Stream>),
+    CategoryClips(String, Period, Result<Vec<Clip>, String>),
+    Popular(String, Result<Vec<Video>, String>),
+    Chapters(String, Vec<Chapter>),
     /// the channels followed in this app, with their streams
     Follows(Result<Vec<(User, Option<Stream>)>, String>),
     Me(Result<Me, String>),
@@ -208,7 +247,8 @@ pub enum Msg {
     Badges(String, tw::Badges),
     MyEmotes(tw::EmoteGroups),
     Sent(Result<(), String>),
-    Card(User),
+    /// someone's card in chat: who, and when they joined and their followers
+    Card(User, Option<(i64, u64)>),
     /// what a recording or clip can be saved as, by its id
     Qualities(String, Result<Vec<download::Quality>, String>),
     /// a media key, headset button or Windows' media flyout
@@ -224,6 +264,8 @@ pub enum Undo {
     Channel(String),
     Category(String),
     Unfollow(User),
+    UnfollowCategory(Category),
+    Ignored(String),
     Watched(Watched),
     AllWatched(Vec<Watched>),
 }
@@ -241,11 +283,18 @@ pub enum Act {
     Channel(String),
     Category(String),
     Search(String),
+    /// live channels with this tag
+    Tag(String),
     Open(Link),
     Browser(String),
     Copy(String, &'static str),
     Follow(User),
     Unfollow(String),
+    FollowCategory(Category),
+    UnfollowCategory(String),
+    /// hides someone's messages in chat: login, name
+    Ignore(String, String),
+    ForgetSearches,
     HideChannel(String),
     HideCategory(String),
     Seek(f64),
@@ -708,6 +757,7 @@ impl App {
             video: None,
             clip: None,
             storyboard: None,
+            chapters: vec![],
             channel: Load::default(),
             refreshed: Instant::now(),
             last_save: Instant::now(),
@@ -730,7 +780,25 @@ impl App {
         self.start(n, 0.0);
     }
 
+    /// Shows what's playing again instead of opening it anew (from the start: `again`).
+    fn show_again(&mut self, source: &Source, again: bool) -> bool {
+        let on = self.now.as_ref().is_some_and(|n| n.source == *source && !n.live) && self.player_error.is_none() && self.player.as_ref().is_some_and(|p| p.snapshot(|s| s.error.is_none()));
+        if on {
+            if again {
+                self.seek(0.0);
+            }
+            if self.popout.is_some() {
+                self.pop_in();
+            }
+            self.go(Page::Watch);
+        }
+        on
+    }
+
     pub fn play_video(&mut self, v: Video, at: Option<f64>) {
+        if self.show_again(&Source::Vod(v.id.clone()), at == Some(0.0)) {
+            return;
+        }
         let at = at.unwrap_or_else(|| self.lib.position(&v.id).map_or(0.0, |w| w.at));
         let mut n = App::blank(Source::Vod(v.id.clone()), v.user.clone());
         (n.title, n.game, n.thumb) = (v.title.clone(), v.game.clone(), v.thumb.clone());
@@ -739,6 +807,9 @@ impl App {
     }
 
     pub fn play_clip(&mut self, c: Clip) {
+        if self.show_again(&Source::Clip(c.slug.clone()), false) {
+            return;
+        }
         let mut n = App::blank(Source::Clip(c.slug.clone()), c.user.clone());
         (n.title, n.game, n.thumb) = (c.title.clone(), c.game.clone(), c.thumb.clone());
         n.clip = Some(c);
@@ -747,15 +818,7 @@ impl App {
 
     pub fn play_saved(&mut self, s: store::Saved, again: bool) {
         let source = Source::File(s.path.clone());
-        if self.now.as_ref().is_some_and(|n| n.source == source) && self.player_error.is_none() && self.player.as_ref().is_some_and(|p| p.snapshot(|s| s.error.is_none())) {
-            // already on: just show it
-            if again {
-                self.seek(0.0);
-            }
-            if self.popout.is_some() {
-                self.pop_in();
-            }
-            self.go(Page::Watch);
+        if self.show_again(&source, again) {
             return;
         }
         let user = if s.channel.login.is_empty() { User { name: s.user, ..Default::default() } } else { s.channel };
@@ -772,6 +835,10 @@ impl App {
             _ => return,
         };
         let known = n.video.as_ref().map(|v| v.storyboard.clone()).filter(|s| !s.is_empty());
+        if matches!(n.source, Source::Vod(_)) && !n.live {
+            let id = id.clone();
+            spawn(&self.tx, &self.wake, move || Msg::Chapters(id.clone(), tw::chapters(&id).unwrap_or_default()));
+        }
         spawn(&self.tx, &self.wake, move || {
             let url = known.or_else(|| tw::video_info(&id).ok().map(|v| v.storyboard));
             Msg::Storyboard(id, url.and_then(|u| Storyboard::load(&u)))
@@ -998,8 +1065,18 @@ impl App {
         match &mut self.page {
             Page::Category(c) => {
                 if c.data.ask(FOREVER) {
-                    let s = c.slug.clone();
-                    spawn(&tx, &wake, move || Msg::Category(s.clone(), tw::category_page(&s)));
+                    let (s, fewest, lang) = (c.slug.clone(), c.fewest, self.settings.stream_lang.clone());
+                    spawn(&tx, &wake, move || Msg::Category(s.clone(), tw::category_page(&s, fewest, &lang)));
+                }
+                if c.tab == CategoryTab::Clips && c.period != Period::Week && c.clips.ask(FOREVER) {
+                    let (s, p) = (c.slug.clone(), c.period);
+                    spawn(&tx, &wake, move || Msg::CategoryClips(s.clone(), p, tw::category_clips(&s, p)));
+                }
+            }
+            Page::Tag(t) => {
+                if t.data.ask(Duration::from_secs(180)) {
+                    let (tag, lang) = (t.tag.clone(), self.settings.stream_lang.clone());
+                    spawn(&tx, &wake, move || Msg::Tag(tag.clone(), tw::tag_streams(&tag, &lang)));
                 }
             }
             Page::Channel(c) => {
@@ -1010,6 +1087,10 @@ impl App {
                 if matches!(c.tab, ChannelTab::Clips | ChannelTab::Home) && c.clips.ask(FOREVER) {
                     let (l, p) = (c.login.clone(), c.period);
                     spawn(&tx, &wake, move || Msg::Clips(l.clone(), p, tw::clips(&l, p)));
+                }
+                if c.tab == ChannelTab::Videos && c.popular && c.popular_list.ask(FOREVER) {
+                    let l = c.login.clone();
+                    spawn(&tx, &wake, move || Msg::Popular(l.clone(), tw::popular_videos(&l)));
                 }
             }
             Page::Search(s) => {
@@ -1029,9 +1110,10 @@ impl App {
         self.local_live.at = None;
         match &mut self.page {
             Page::Home | Page::Browse => self.browse.at = None,
-            Page::Category(c) => c.data.at = None,
-            Page::Channel(c) => (c.data.at, c.clips.at) = (None, None),
+            Page::Category(c) => (c.data.at, c.clips.at) = (None, None),
+            Page::Channel(c) => (c.data.at, c.clips.at, c.popular_list.at) = (None, None, None),
             Page::Search(s) => s.data.at = None,
+            Page::Tag(t) => t.data.at = None,
             Page::Watch => self.act(Act::Reload),
             _ => {}
         }
@@ -1070,6 +1152,31 @@ impl App {
             Msg::Clips(login, period, r) => {
                 if let Some(c) = self.pages().find_map(|p| if let Page::Channel(c) = p { (c.login == login && c.period == period).then_some(c) } else { None }) {
                     c.clips.set(r);
+                }
+            }
+            Msg::CategoryClips(slug, period, r) => {
+                if let Some(c) = self.pages().find_map(|p| if let Page::Category(c) = p { (c.slug == slug && c.period == period).then_some(c) } else { None }) {
+                    c.clips.set(r);
+                }
+            }
+            Msg::Opened(login, s) => match s {
+                Some(s) => self.watch(s),
+                None => self.act(Act::Channel(login)),
+            },
+            Msg::Tag(tag, r) => {
+                if let Some(t) = self.pages().find_map(|p| if let Page::Tag(t) = p { (t.tag == tag).then_some(t) } else { None }) {
+                    t.data.set(r);
+                }
+            }
+            Msg::Popular(login, r) => {
+                if let Some(c) = self.pages().find_map(|p| if let Page::Channel(c) = p { (c.login == login).then_some(c) } else { None }) {
+                    c.popular_list.set(r);
+                }
+            }
+            Msg::Chapters(id, list) => {
+                if let Some(n) = self.now.as_mut().filter(|n| n.source == Source::Vod(id.clone())) {
+                    // one chapter is no help
+                    n.chapters = if list.len() > 1 { list } else { vec![] };
                 }
             }
             Msg::Search(q, r) => {
@@ -1128,12 +1235,15 @@ impl App {
             }
             Msg::Refresh(login, s) => {
                 let Some(n) = self.now.as_mut().filter(|n| n.user.login == login && n.live) else { return };
-                if let Some(s) = s {
-                    let had = n.live_vod.is_some();
-                    update_live(n, s);
-                    if !had && n.live_vod.is_some() {
-                        self.load_storyboard();
+                match s {
+                    Some(s) => {
+                        let had = n.live_vod.is_some();
+                        update_live(n, s);
+                        if !had && n.live_vod.is_some() {
+                            self.load_storyboard();
+                        }
                     }
+                    None => {}
                 }
             }
             Msg::VideoInfo(id, r) => match r {
@@ -1193,9 +1303,10 @@ impl App {
                     c.note(&e, time);
                 }
             }
-            Msg::Card(u) => {
+            Msg::Card(u, since) => {
                 if let Some(c) = self.chat.as_mut().filter(|c| c.card.as_ref().is_some_and(|c| c.0 == u.login)) {
                     c.card_info = Some(u);
+                    c.card_since = since;
                 }
             }
             Msg::Qualities(id, r) => self.got_qualities(&id, r),
@@ -1230,8 +1341,9 @@ impl App {
             Act::Video(v, at) => self.play_video(v, at),
             Act::Clip(c) => self.play_clip(c),
             Act::Saved(s, again) => self.play_saved(s, again),
-            Act::Channel(login) => self.go(Page::Channel(Box::new(ChannelState { login, tab: ChannelTab::Home, data: Load::default(), period: Period::Week, clips: Load::default() }))),
-            Act::Category(slug) => self.go(Page::Category(CategoryState { slug, clips: false, data: Load::default() })),
+            Act::Channel(login) => self.go(Page::Channel(Box::new(ChannelState::new(login)))),
+            Act::Category(slug) => self.go(Page::Category(CategoryState { slug, tab: CategoryTab::Live, fewest: false, data: Load::default(), period: Period::Week, clips: Load::default() })),
+            Act::Tag(tag) => self.go(Page::Tag(TagState { tag, data: Load::default() })),
             Act::Search(q) => {
                 let q = q.trim().to_string();
                 if q.is_empty() {
@@ -1247,13 +1359,13 @@ impl App {
                 self.go(Page::Search(SearchState { query: q, data: Load::default() }));
             }
             Act::Open(Link::Channel(login)) => {
-                // live: play it, else its page
-                let n = App::blank(Source::Live(login.clone()), User { name: login.clone(), login: login.clone(), ..Default::default() });
-                let (tx, wake) = (self.tx.clone(), self.wake.clone());
-                let mut n = n;
-                n.live = true;
-                self.start(n, 0.0);
-                spawn(&tx, &wake, move || Msg::Refresh(login.clone(), tw::users(&[login]).ok().and_then(|mut v| v.pop()).and_then(|u| u.1)));
+                // live: play it, else its page (asked first, so what's playing goes on when it
+                // isn't live)
+                if self.now.as_ref().is_some_and(|n| n.live && n.user.login == login) {
+                    self.go(Page::Watch);
+                    return;
+                }
+                spawn(&self.tx, &self.wake, move || Msg::Opened(login.clone(), tw::users(&[login]).ok().and_then(|mut v| v.pop()).and_then(|u| u.1)));
             }
             Act::Open(Link::Video(id, at)) => {
                 if at > 0.0 {
@@ -1288,6 +1400,35 @@ impl App {
                 if let Some(l) = &mut self.local_live.data {
                     l.retain(|s| s.user.login != login);
                 }
+                self.lib_dirty = true;
+            }
+            Act::Ignore(login, name) => {
+                if let Some(c) = &mut self.chat {
+                    c.lines.retain(|l| l.msg.login != login);
+                }
+                if !self.settings.ignored.contains(&login) {
+                    self.settings.ignored.push(login.clone());
+                    self.settings_dirty = true;
+                }
+                self.toast_undo(format!("{name}'s messages are hidden"), Undo::Ignored(login));
+            }
+            Act::ForgetSearches => {
+                self.lib.searches.clear();
+                self.lib_dirty = true;
+                self.toast("Recent searches cleared");
+            }
+            Act::FollowCategory(c) => {
+                if !self.lib.follows_category(&c.slug) {
+                    self.toast(format!("Following {} in this app", c.name));
+                    self.lib.categories.push(c);
+                    self.lib_dirty = true;
+                }
+            }
+            Act::UnfollowCategory(slug) => {
+                if let Some(c) = self.lib.categories.iter().find(|c| c.slug == slug).cloned() {
+                    self.toast_undo(format!("Unfollowed {}", c.name), Undo::UnfollowCategory(c));
+                }
+                self.lib.categories.retain(|c| c.slug != slug);
                 self.lib_dirty = true;
             }
             Act::HideChannel(login) => {
@@ -1382,6 +1523,12 @@ impl App {
                             self.lib.follows.push(u);
                         }
                         self.local_live.at = None;
+                    }
+                    Some(Undo::Ignored(login)) => self.settings.ignored.retain(|x| *x != login),
+                    Some(Undo::UnfollowCategory(c)) => {
+                        if !self.lib.follows_category(&c.slug) {
+                            self.lib.categories.push(c);
+                        }
                     }
                     Some(Undo::Watched(w)) => {
                         if self.lib.position(&w.id).is_none() {
@@ -1515,6 +1662,10 @@ impl App {
         }
         if !matches!(self.page, Page::Watch) && pressed(Key::Home) {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("scroll-top"), true));
+        }
+        // a recording: Home goes back to its start (like YouTube)
+        if matches!(self.page, Page::Watch) && self.now.as_ref().is_some_and(|n| !n.live) && pressed(Key::Home) {
+            self.seek(0.0);
         }
         if ctrl(Key::R) || pressed(Key::F5) {
             self.refresh();

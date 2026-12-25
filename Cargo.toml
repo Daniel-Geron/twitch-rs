@@ -1,6 +1,6 @@
 [package]
 name = "twitch-rs"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "A lightweight native Twitch client for Windows with uBlock Origin, BetterTTV and FrankerFaceZ features built in. No Electron, no browser engine."
 license = "MIT"
