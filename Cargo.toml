@@ -1,6 +1,6 @@
 [package]
 name = "twitch-rs"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "A lightweight native Twitch client for Windows with uBlock Origin, BetterTTV and FrankerFaceZ features built in. No Electron, no browser engine."
 license = "MIT"
@@ -21,6 +21,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
 unicode-bidi = "0.3"
+unicode-segmentation = "1.13"
+# which font file has a letter (egui lays out the letters of every file by themselves)
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
 open = "5"
 # Windows' folder picker
 rfd = { version = "0.15", default-features = false }
@@ -32,7 +35,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 webpki-roots = "1"
 # emotes are animated GIF and WebP
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_Security", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_UI_Controls"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_Security", "Win32_UI_Shell", "Win32_System_Com", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_UI_Controls"] }
 
 [profile.release]
 opt-level = 3

@@ -2,7 +2,7 @@
 //! (see `watch.rs`).
 
 use crate::app::{Act, App, CategoryState, CategoryTab, ChannelState, ChannelTab, Load, Page, SearchState, TagState};
-use crate::bidi;
+use crate::bidi::{self, Tip};
 use crate::download::Item;
 use crate::store::{Animate, Deleted, ThemePref, Watched};
 use crate::theme::{self, Pal, bold, font, icon, icon_font};
@@ -315,10 +315,10 @@ impl App {
                 ui.painter().circle_stroke(ar.center(), 18.0, Stroke::new(2.0, p.line));
             }
             self.avatar(ui, ar, &me);
-            let resp = resp.on_hover_text(&me.name);
+            let resp = resp.tip(&me.name);
             egui::Popup::menu(&resp).show(|ui| {
                 ui.set_min_width(200.0);
-                ui.label(egui::RichText::new(&me.name).font(bold(15.0)).color(p.text));
+                bidi::label(ui, egui::RichText::new(&me.name).font(bold(15.0)).color(p.text));
                 ui.separator();
                 if ui.button(format!("{}   Your channel", icon::SUBS)).clicked() {
                     acts.push(Act::Channel(me.login.clone()));
@@ -727,12 +727,13 @@ impl App {
             egui::Frame::new().fill(p.chip_on).corner_radius(8).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
                 ui.set_max_width((screen.width() - 40.0).min(520.0));
                 let text = egui::RichText::new(msg).color(p.chip_on_text).font(font(14.0));
+                ui.style_mut().interaction.selectable_labels = false;
                 if !undo {
-                    ui.label(text);
+                    bidi::label(ui, text);
                     return;
                 }
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(text).selectable(false));
+                    bidi::label(ui, text);
                     ui.add_space(10.0);
                     let link = theme::pal(!p.dark).link;
                     let b = ui.add(egui::Label::new(egui::RichText::new("Undo").color(link).font(bold(14.0))).selectable(false).sense(Sense::click()));
@@ -788,7 +789,7 @@ impl App {
             if ui.button(format!("{}   Open channel", icon::PEOPLE)).clicked() {
                 acts.push(Act::Channel(s.user.login.clone()));
             }
-            if !s.game.is_empty() && ui.button(format!("{}   More {}", icon::GLOBE, s.game)).clicked() {
+            if !s.game.is_empty() && ui.button(bidi::wt(ui, format!("{}   More {}", icon::GLOBE, s.game))).clicked() {
                 acts.push(Act::Category(s.game_slug.clone()));
             }
             if self.lib.follows(&s.user.login) {
@@ -805,7 +806,7 @@ impl App {
             if ui.button(format!("{}   Hide this channel", icon::HIDE)).clicked() {
                 acts.push(Act::HideChannel(s.user.login.clone()));
             }
-            if !s.game.is_empty() && ui.button(format!("{}   Hide {}", icon::HIDE, s.game)).clicked() {
+            if !s.game.is_empty() && ui.button(bidi::wt(ui, format!("{}   Hide {}", icon::HIDE, s.game))).clicked() {
                 acts.push(Act::HideCategory(s.game.clone()));
             }
         });
@@ -981,7 +982,7 @@ impl App {
             } else if ui.button(format!("{}   Follow", icon::HEART)).clicked() {
                 acts.push(Act::FollowCategory(Category { viewers: 0, ..c.clone() }));
             }
-            if ui.button(format!("{}   Hide {}", icon::HIDE, c.name)).clicked() {
+            if ui.button(bidi::wt(ui, format!("{}   Hide {}", icon::HIDE, c.name))).clicked() {
                 acts.push(Act::HideCategory(c.name.clone()));
             }
         });
@@ -1609,7 +1610,8 @@ impl App {
         if !c.socials.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 for (name, url) in &c.socials {
-                    if ui.button(format!("{}  {}", icon::LINK, if name.is_empty() { url } else { name })).on_hover_text(url).clicked() {
+                    let label = bidi::wt(ui, format!("{}  {}", icon::LINK, if name.is_empty() { url } else { name }));
+                    if ui.button(label).on_hover_text(url).clicked() {
                         open_link(url, acts);
                     }
                 }
@@ -1666,7 +1668,7 @@ impl App {
             badge(ui, pic.right_bottom() + vec2(-8.0, -8.0), Align2::RIGHT_BOTTOM, &left, Color32::from_black_alpha(190));
             progress(ui, pic, if w.at > 0.0 && w.secs > 0.0 { (w.at / w.secs) as f32 } else { 1.0 }, p);
             line_at(ui, pos2(r.left(), pic.bottom() + 9.0), &w.title, bold(14.5), p.text, r.width());
-            line_at(ui, pos2(r.left(), pic.bottom() + 30.0), &format!("{}  •  watched {}", w.user.name, ago(w.when)), font(13.0), p.dim, r.width());
+            line_at(ui, pos2(r.left(), pic.bottom() + 30.0), &format!("{}  •  watched {}", bidi::isolate(&w.user.name), ago(w.when)), font(13.0), p.dim, r.width());
             resp.context_menu(|ui| {
                 if ui.button(format!("{}   Download", icon::DOWNLOAD)).clicked() {
                     acts.push(Act::Download(Item::Video(Video { id: w.id.clone(), user: w.user.clone(), title: w.title.clone(), secs: w.secs, ..Default::default() })));
@@ -2007,11 +2009,8 @@ pub fn bare_field(ui: &mut Ui) {
 /// User text over several lines, Hebrew in the right order; it can be selected and copied.
 pub fn bidi_label(ui: &mut Ui, text: &str, f: egui::FontId, color: Color32, width: f32, rows: usize) {
     if bidi::has_rtl(text) {
-        let g = bidi::galley(ui.painter(), text, f, color, width, rows);
-        let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y), Sense::click());
-        let x = bidi::draw_x(&g, r.left(), r.right());
-        ui.painter().galley(pos2(x, r.top()), g, color);
-        resp.context_menu(|ui| {
+        let all = bidi::Reading { width, full: true, rows, ..bidi::Reading::new(text, egui::TextFormat::simple(f, color)) };
+        all.show(ui).0.context_menu(|ui| {
             if ui.button("Copy").clicked() {
                 ui.ctx().copy_text(text.to_string());
             }
@@ -2113,7 +2112,7 @@ fn list_editor(ui: &mut Ui, p: Pal, drafts: &mut std::collections::HashMap<&'sta
         let mut gone = None;
         ui.horizontal_wrapped(|ui| {
             for (i, w) in list.iter().enumerate() {
-                if ui.button(format!("{w}  {}", icon::CLOSE)).on_hover_text("Remove").clicked() {
+                if ui.button(bidi::wt(ui, format!("{}  {}", bidi::isolate(w), icon::CLOSE))).on_hover_text("Remove").clicked() {
                     gone = Some(i);
                 }
             }
@@ -2130,10 +2129,10 @@ pub fn centered_note(ui: &mut Ui, p: Pal, ic: &str, title: &str, body: &str) {
     ui.vertical_centered(|ui| {
         ui.label(egui::RichText::new(ic).font(icon_font(40.0)).color(p.dim));
         ui.add_space(10.0);
-        ui.label(egui::RichText::new(title).font(bold(20.0)).color(p.text));
+        bidi::label(ui, egui::RichText::new(title).font(bold(20.0)).color(p.text));
         ui.add_space(4.0);
         ui.set_max_width(520.0);
-        ui.label(egui::RichText::new(body).color(p.dim));
+        bidi::label(ui, egui::RichText::new(body).color(p.dim));
     });
 }
 
@@ -2145,7 +2144,7 @@ pub fn icon_button(ui: &mut Ui, r: Rect, ic: &str, size: f32, p: Pal, tip: &str)
         ui.painter().circle_filled(r.center(), r.width().min(r.height()) / 2.0 * press, p.hover.gamma_multiply(h));
     }
     ui.painter().text(r.center(), Align2::CENTER_CENTER, ic, icon_font(size), p.text);
-    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+    if tip.is_empty() { resp } else { resp.tip(tip) }
 }
 
 pub fn pill(ui: &mut Ui, r: Rect, label: &str, strong: bool, p: Pal) -> egui::Response {

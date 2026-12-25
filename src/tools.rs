@@ -50,8 +50,37 @@ pub fn ffmpeg() -> Option<&'static Path> {
     P.get_or_init(|| search("ffmpeg.exe", &[])).as_deref()
 }
 
+/// One of the folders Windows keeps for the user. They may have moved it to another disk, so it
+/// isn't always the one with that name in their user folder.
+fn known_folder(id: &windows_sys::core::GUID, name: &str) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
+    // (tests stay out of the real ones)
+    if !cfg!(test) {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        // SAFETY: on success it's a text that ends in a zero and is ours to free
+        let found = unsafe {
+            let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) >= 0 && !p.is_null();
+            let path = ok.then(|| {
+                let n = (0..).take_while(|&i| *p.add(i) != 0).count();
+                PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, n)))
+            });
+            CoTaskMemFree(p as *const _);
+            path
+        };
+        if let Some(d) = found.filter(|d| d.is_absolute()) {
+            return d;
+        }
+    }
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(name)
+}
+
 pub fn downloads_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads")).unwrap_or_else(|| PathBuf::from("."))
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads, "Downloads")
+}
+
+pub fn pictures_dir() -> PathBuf {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Pictures, "Pictures")
 }
 
 /// Opens Explorer with the file selected.

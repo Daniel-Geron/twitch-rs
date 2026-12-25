@@ -285,7 +285,7 @@ fn job_row(ui: &mut Ui, w: f32, j: &Job, p: Pal) -> bool {
     let (x, right) = (r.left() + 16.0, r.right() - 16.0);
     let br = Rect::from_min_size(pos2(right - 84.0, r.center().y - 17.0), vec2(84.0, 34.0));
     let tw = br.left() - x - 16.0;
-    line_at(ui, pos2(x, r.top() + 11.0), &format!("{}  •  {}", j.item.user().name, j.item.title()), bold(14.5), p.text, tw);
+    line_at(ui, pos2(x, r.top() + 11.0), &format!("{}  •  {}", bidi::isolate(&j.item.user().name), j.item.title()), bold(14.5), p.text, tw);
     let mut what = j.quality.name.clone();
     if j.from > 0.0 || j.to.is_some() {
         what.push_str(&format!(", {} to {}", clock(j.from), j.to.map_or("the end".into(), clock)));
@@ -354,7 +354,7 @@ impl App {
         let x = pic.right() + 14.0;
         let tw = r.right() - 96.0 - x;
         line_at(ui, pos2(x, r.top() + 17.0), &s.title, bold(14.5), p.text, tw);
-        let mut facts = [s.user.as_str(), &ext, &download::size(s.size), &crate::tw::ago(s.when)].join("  •  ");
+        let mut facts = [bidi::isolate(&s.user).as_str(), &ext, &download::size(s.size), &crate::tw::ago(s.when)].join("  •  ");
         if s.at > 0.0 {
             facts.push_str(&format!("  •  at {} of {}", clock(s.at), clock(s.secs)));
         }

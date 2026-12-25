@@ -258,7 +258,8 @@ impl App {
             let text = st.error.clone().unwrap_or_default();
             ui.painter().text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, if ended { "The stream has ended" } else { "This can't be played" }, bold(19.0), say);
             let g = bidi::galley(ui.painter(), &text, font(14.0), sub, (r.width() - 60.0).max(50.0), 2);
-            ui.painter().galley(pos2(c.x - g.size().x / 2.0, c.y - 16.0), g, sub);
+            let half = g.size().x / 2.0;
+            ui.painter().galley(pos2(bidi::draw_x(&g, c.x - half, c.x + half), c.y - 16.0), g, sub);
             let dark = theme::pal(true);
             let b = |x: f32| Rect::from_center_size(c + vec2(x, 44.0), vec2(150.0, 34.0));
             if ended && st.rewinds {
@@ -606,7 +607,7 @@ impl App {
         }
         let g = bidi::galley(ui.painter(), &status, font(13.5), fg, (end - 8.0 - status_at).max(1.0), 1);
         if end - 8.0 - status_at > 30.0 {
-            ui.painter().galley(pos2(status_at, row_y - g.size().y / 2.0), g, fg);
+            ui.painter().galley(pos2(bidi::draw_x(&g, status_at, status_at + g.size().x), row_y - g.size().y / 2.0), g, fg);
         }
     }
 
@@ -692,7 +693,7 @@ impl App {
         } else if let Some(c) = &clip {
             facts.push(format!("{} views", short(c.views)));
             facts.push(ago(c.created));
-            facts.push(format!("clipped by {}", c.curator));
+            facts.push(format!("clipped by {}", bidi::isolate(&c.curator)));
         } else if file.is_some() {
             facts.push("Downloaded".into());
         }
@@ -708,11 +709,11 @@ impl App {
                 }
             }
             for t in &tags {
-                let g = ui.painter().layout_no_wrap(t.clone(), font(12.5), p.dim);
+                let g = bidi::galley(ui.painter(), t, font(12.5), p.dim, f32::INFINITY, 1);
                 let (tr, resp) = ui.allocate_exact_size(g.size() + vec2(18.0, 7.0), Sense::click());
                 let h = crate::views::hover_fade(ui, resp.id, resp.hovered());
                 ui.painter().rect_filled(tr, tr.height() / 2.0, crate::views::lerp_color(p.surface, p.line, h));
-                ui.painter().galley(tr.min + vec2(9.0, 3.5), g, p.dim);
+                ui.painter().galley(pos2(bidi::draw_x(&g, tr.left() + 9.0, tr.right() - 9.0), tr.top() + 3.5), g, p.dim);
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Live channels with this tag").clicked() {
                     acts.push(Act::Tag(t.clone()));
                 }
@@ -729,7 +730,7 @@ impl App {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 for c in &chapters {
-                    if ui.button(format!("{}   {}", clock(c.start), c.name)).on_hover_text(format!("{} long", clock(c.secs))).clicked() {
+                    if ui.button(bidi::wt(ui, format!("{}   {}", clock(c.start), bidi::isolate(&c.name)))).on_hover_text(format!("{} long", clock(c.secs))).clicked() {
                         acts.push(Act::Seek(c.start));
                     }
                 }
@@ -739,7 +740,7 @@ impl App {
         if let Some(c) = &data.data {
             ui.painter().hline(r.x_range(), ui.cursor().top(), Stroke::new(1.0, p.line));
             ui.add_space(14.0);
-            ui.label(egui::RichText::new(format!("About {}", c.user.name)).font(bold(18.0)).color(p.text));
+            bidi::label(ui, egui::RichText::new(format!("About {}", c.user.name)).font(bold(18.0)).color(p.text));
             ui.label(egui::RichText::new(format!("{} followers", short(c.followers))).color(p.dim));
             ui.add_space(4.0);
             self.about(ui, c, acts);
@@ -846,10 +847,10 @@ impl App {
             if c.is_live() && signed_in && !m.id.is_empty() && ui.button(format!("{}   Reply", icon::REPLY)).clicked() {
                 c.reply = Some((m.id.clone(), m.name.clone()));
             }
-            if ui.button(format!("{}   About {}", icon::PEOPLE, m.name)).clicked() {
+            if ui.button(bidi::wt(ui, format!("{}   About {}", icon::PEOPLE, m.name))).clicked() {
                 c.card = Some((m.login.clone(), m.name.clone()));
             }
-            if ui.button(format!("{}   Ignore {}", icon::HIDE, m.name)).clicked() {
+            if ui.button(bidi::wt(ui, format!("{}   Ignore {}", icon::HIDE, m.name))).clicked() {
                 acts.push(Act::Ignore(m.login.clone(), m.name.clone()));
             }
         });
@@ -892,7 +893,7 @@ impl App {
                         if let Some(url) = pic {
                             self.emote(ui, &url, 56.0, true);
                         }
-                        ui.label(egui::RichText::new(text).font(font(13.0)));
+                        bidi::label(ui, egui::RichText::new(text).font(font(13.0)));
                     });
                 });
             });
@@ -1288,7 +1289,7 @@ impl App {
             return;
         }
         let p = self.pal;
-        let title = format!("{}: {}", now.user.name, now.title);
+        let title = format!("{}: {}", bidi::isolate(&now.user.name), now.title);
         let screen = ui.max_rect();
         let w = 400.0f32.min(screen.width() * 0.4);
         let h = (w * 9.0 / 16.0).round();
@@ -1363,7 +1364,7 @@ impl App {
             }
             self.controls(ui, controls, false, acts);
             if let Some(n) = &self.now {
-                let t = format!("{}: {}", n.user.name, n.title);
+                let t = format!("{}: {}", bidi::isolate(&n.user.name), n.title);
                 let top = Rect::from_min_size(r.min, vec2(r.width(), 52.0));
                 let shade = Rect::from_min_size(r.min, vec2(r.width(), 110.0));
                 if overlay {

@@ -9,8 +9,9 @@ use crate::irc::{self, Event, Msg};
 use crate::store::{Animate, Deleted, Settings};
 use crate::theme::{self, Pal, bold, font};
 use crate::tw::{self, Badges, EmoteGroups, Replayed};
-use egui::{Color32, FontId, Painter, Rect, pos2, vec2};
+use egui::{Color32, FontId, Painter, Rect, Vec2, pos2, vec2};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Messages kept; scrolled up, more (so what you're reading isn't taken away).
@@ -188,14 +189,15 @@ pub struct Line {
 struct Piece {
     w: f32,
     h: f32,
-    what: What,
-    gap: f32,
-    /// right-to-left, left-to-right, or like its neighbours
-    dir: Option<bool>,
+    /// (the space between two others is nothing)
+    what: Option<What>,
+    /// which bytes of what's said it is
+    at: Range<usize>,
 }
 
 /// Where the words of a message go.
-struct Flow {
+struct Flow<'a> {
+    measure: &'a dyn Fn(&str, &FontId) -> Vec2,
     width: f32,
     x: f32,
     y: f32,
@@ -203,94 +205,101 @@ struct Flow {
     /// the time, badges and name: in front of the first row, whatever its direction
     head: Vec<Piece>,
     row: Vec<Piece>,
+    /// the rows before this one
+    rows: Vec<(Vec<Piece>, Vec<Piece>)>,
+    /// what's said, and whether that goes from right to left
+    said: String,
     rtl: bool,
     runs: Vec<Run>,
 }
 
-impl Flow {
+/// What an emote is among the words: a sign.
+const SIGN: &str = "\u{fffc}";
+/// What a link and a mention are: a word that goes from left to right.
+const WORD: &str = "a";
+
+impl Flow<'_> {
     fn push_head(&mut self, w: f32, h: f32, what: What, gap: f32) {
-        let gap = if self.head.is_empty() { 0.0 } else { gap };
-        self.x += gap + w;
-        self.head.push(Piece { w, h, what, gap, dir: None });
+        if !self.head.is_empty() {
+            self.head.push(Piece { w: gap, h: 0.0, what: None, at: 0..0 });
+            self.x += gap;
+        }
+        self.head.push(Piece { w, h, what: Some(what), at: 0..0 });
+        self.x += w;
     }
 
-    fn push(&mut self, w: f32, h: f32, what: What, gap: f32, dir: Option<bool>) {
-        let first = self.row.is_empty() && self.head.is_empty();
-        let gap = if first { 0.0 } else { gap };
-        if self.x + gap + w > self.width && !first {
-            self.end_row();
-            self.x = w;
-            self.row.push(Piece { w, h, what, gap: 0.0, dir });
-            return;
+    /// `said`: the word, or what it is among them.
+    fn push(&mut self, w: f32, h: f32, what: What, said: &str, gap: f32) {
+        if self.x > 0.0 && self.x + gap + w > self.width {
+            self.next_row();
         }
-        self.x += gap + w;
-        self.row.push(Piece { w, h, what, gap, dir });
+        if gap > 0.0 {
+            let from = self.said.len();
+            if from > 0 {
+                self.said.push(' ');
+            }
+            if self.x > 0.0 {
+                let space = Piece { w: gap, h: 0.0, what: None, at: from..self.said.len() };
+                if self.row.is_empty() { self.head.push(space) } else { self.row.push(space) }
+                self.x += gap;
+            }
+        }
+        let from = self.said.len();
+        self.said.push_str(said);
+        self.row.push(Piece { w, h, what: Some(what), at: from..self.said.len() });
+        self.x += w;
     }
 
-    /// Puts the row's pieces in the order they're seen.
-    fn end_row(&mut self) {
-        let h = self.row.iter().chain(&self.head).map(|p| p.h).fold(self.row_h, f32::max);
-        let mut x = 0.0;
-        for p in std::mem::take(&mut self.head) {
-            x += p.gap;
-            self.runs.push(Run { r: Rect::from_min_size(pos2(x, self.y + (h - p.h) / 2.0), vec2(p.w, p.h)), what: p.what });
-            x += p.w;
-        }
-        let row = order(std::mem::take(&mut self.row), self.rtl);
-        if self.rtl {
-            let used: f32 = row.iter().map(|p| p.w + p.gap).sum();
-            x = (self.width - used).max(x);
-        }
-        for p in row {
-            x += p.gap;
-            self.runs.push(Run { r: Rect::from_min_size(pos2(x, self.y + (h - p.h) / 2.0), vec2(p.w, p.h)), what: p.what });
-            x += p.w;
-        }
-        self.y += h;
+    fn next_row(&mut self) {
+        self.rows.push((std::mem::take(&mut self.head), std::mem::take(&mut self.row)));
         self.x = 0.0;
     }
-}
 
-/// Reorders a row with right-to-left words in it (whole words; their letters are the text
-/// engine's job).
-fn order(mut row: Vec<Piece>, rtl: bool) -> Vec<Piece> {
-    if !rtl && !row.iter().any(|p| p.dir == Some(true)) {
-        return row;
-    }
-    let lead = row.first().map_or(0.0, |p| p.gap);
-    let gap = row.iter().skip(1).map(|p| p.gap).fold(0.0, f32::max);
-    let dirs: Vec<Option<bool>> = row.iter().map(|p| p.dir).collect();
-    let dir = |i: usize| {
-        dirs[i].unwrap_or_else(|| {
-            let before = dirs[..i].iter().rev().flatten().next().copied().unwrap_or(rtl);
-            let after = dirs[i + 1..].iter().flatten().next().copied().unwrap_or(rtl);
-            if before == after { before } else { rtl }
-        })
-    };
-    let d: Vec<bool> = (0..row.len()).map(dir).collect();
-    // words running against the message's direction are turned around, then all of it if needed
-    let mut i = 0;
-    while i < row.len() {
-        let j = (i..row.len()).find(|j| d[*j] == rtl).unwrap_or(row.len());
-        if j > i {
-            row[i..j].reverse();
+    /// Puts every row's pieces in the order they're seen in. (Which that is takes all that's said:
+    /// a number after an English word goes with it, a "!" after a Hebrew one doesn't always.)
+    fn end(&mut self) {
+        if !self.row.is_empty() || !self.head.is_empty() {
+            self.next_row();
         }
-        i = j.max(i + 1);
+        let said = std::mem::take(&mut self.said);
+        let order = bidi::Order::new(&said, self.rtl);
+        for (head, row) in std::mem::take(&mut self.rows) {
+            let h = row.iter().chain(&head).map(|p| p.h).fold(self.row_h, f32::max);
+            let mut x = 0.0;
+            let mut put = |x: &mut f32, w: f32, tall: f32, what: Option<What>| {
+                if let Some(what) = what {
+                    self.runs.push(Run { r: Rect::from_min_size(pos2(*x, self.y + (h - tall) / 2.0), vec2(w, tall)), what });
+                }
+                *x += w;
+            };
+            for p in head {
+                put(&mut x, p.w, p.h, p.what);
+            }
+            if self.rtl {
+                x = (self.width - row.iter().map(|p| p.w).sum::<f32>()).max(x);
+            }
+            let all = row.first().map_or(0, |p| p.at.start)..row.last().map_or(0, |p| p.at.end);
+            for (run, back) in order.runs(all) {
+                let mut here: Vec<&Piece> = row.iter().filter(|p| p.at.start < run.end && run.start < p.at.end).collect();
+                if back {
+                    here.reverse();
+                }
+                for p in here {
+                    match &p.what {
+                        // (signs at a word's ends can go another way than its letters)
+                        Some(What::Text(t, c, f)) if t.len() == p.at.len() => {
+                            let part = &t[run.start.max(p.at.start) - p.at.start..run.end.min(p.at.end) - p.at.start];
+                            let w = if part.len() == t.len() { p.w } else { (self.measure)(part, f).x };
+                            let part = if back && !bidi::has_rtl(part) { bidi::reversed(part) } else { part.to_string() };
+                            put(&mut x, w, p.h, Some(What::Text(part, *c, f.clone())));
+                        }
+                        what => put(&mut x, p.w, p.h, what.clone()),
+                    }
+                }
+            }
+            self.y += h;
+        }
     }
-    if rtl {
-        row.reverse();
-    }
-    for (i, p) in row.iter_mut().enumerate() {
-        p.gap = if i == 0 { lead } else { gap };
-    }
-    row
-}
-
-fn direction(s: &str) -> Option<bool> {
-    if bidi::has_rtl(s) {
-        return Some(true);
-    }
-    s.chars().any(char::is_alphabetic).then_some(false)
 }
 
 /// A name color that can be read on the background (FrankerFaceZ's "adjusted" colors).
@@ -623,24 +632,25 @@ impl Chat {
         let row_h = (size * 1.5).round();
         let space = measure(" ", &plain).x;
         let mut guessed = false;
-        let mut f = Flow { width, x: 0.0, y: 0.0, row_h, head: vec![], row: vec![], rtl: false, runs: vec![] };
+        let mut f = Flow { measure: &measure, width, x: 0.0, y: 0.0, row_h, head: vec![], row: vec![], rows: vec![], said: String::new(), rtl: false, runs: vec![] };
         let notice = m.login.is_empty();
         let text = if deleted || notice { c.p.dim } else { c.p.text };
 
         // "Bob subscribed", or who this answers, above the message
         if !m.system.is_empty() {
-            f.rtl = bidi::starts_rtl(&m.system);
+            // (a Hebrew name doesn't turn Twitch's sentence around)
+            f.rtl = bidi::starts_rtl(m.system.strip_prefix(m.name.as_str()).unwrap_or(&m.system));
             for w in m.system.split(' ').filter(|w| !w.is_empty()) {
                 let z = measure(w, &strong);
-                f.push(z.x, z.y, What::Text(w.to_string(), c.p.text, strong.clone()), space, direction(w));
+                f.push(z.x, z.y, What::Text(w.to_string(), c.p.text, strong.clone()), w, space);
             }
-            f.end_row();
+            f.end();
             if m.text.is_empty() {
                 return (f.y, join(f.runs, space), false);
             }
         } else if let Some(r) = &m.reply {
             let h = measure("A", &small).y;
-            f.runs.push(Run { r: Rect::from_min_size(pos2(0.0, 0.0), vec2(width, h)), what: What::Reply(format!("↪ {}: {}", r.name, r.text)) });
+            f.runs.push(Run { r: Rect::from_min_size(pos2(0.0, 0.0), vec2(width, h)), what: What::Reply(format!("↪ {}: {}", bidi::isolate(&r.name), r.text)) });
             f.y = h + 1.0;
         }
 
@@ -664,7 +674,7 @@ impl Chat {
             // (a name in other letters shows the login too, like on Twitch)
             let mut n = if m.name.is_empty() { m.login.clone() } else { m.name.clone() };
             if !n.eq_ignore_ascii_case(&m.login) {
-                n = format!("{n} ({})", m.login);
+                n = format!("{} ({})", bidi::isolate(&n), m.login);
             }
             if !m.action {
                 n.push(':');
@@ -690,30 +700,27 @@ impl Chat {
                     let e = layers[0].effect;
                     let z = if e & fx::WIDE != 0 { vec2(z.x * 2.0, z.y) } else if e & (fx::LEFT | fx::RIGHT) != 0 { vec2(z.y, z.x.min(z.y * 1.5)) } else { z };
                     let gap = if e & fx::TIGHT != 0 { 0.0 } else { space };
-                    f.push(z.x.min(width), z.y, What::Emote(layers), gap, None);
+                    f.push(z.x.min(width), z.y, What::Emote(layers), SIGN, gap);
                 }
                 Tok::Link(w, u) => {
-                    for part in fit(&w, width, |t| measure(t, &plain).x) {
+                    for (k, part) in fit(&w, width, |t| measure(t, &plain).x).into_iter().enumerate() {
                         let z = measure(&part, &plain);
-                        f.push(z.x, z.y, What::Link(part, u.clone()), space, Some(false));
+                        f.push(z.x, z.y, What::Link(part, u.clone()), WORD, if k == 0 { space } else { 0.0 });
                     }
                 }
                 Tok::Mention(w) => {
                     let z = measure(&w, &strong);
-                    f.push(z.x, z.y, What::Text(w, ink, strong.clone()), space, Some(false));
+                    f.push(z.x, z.y, What::Text(w, ink, strong.clone()), WORD, space);
                 }
                 Tok::Word(w) => {
-                    for part in fit(&w, width, |t| measure(t, &plain).x) {
+                    for (k, part) in fit(&w, width, |t| measure(t, &plain).x).into_iter().enumerate() {
                         let z = measure(&part, &plain);
-                        let d = direction(&part);
-                        f.push(z.x, z.y, What::Text(part, ink, plain.clone()), space, d);
+                        f.push(z.x, z.y, What::Text(part.clone(), ink, plain.clone()), &part, if k == 0 { space } else { 0.0 });
                     }
                 }
             }
         }
-        if !f.row.is_empty() || !f.head.is_empty() {
-            f.end_row();
-        }
+        f.end();
         (f.y.max(row_h), join(f.runs, space), guessed)
     }
 
@@ -1259,11 +1266,58 @@ mod tests {
 
     #[test]
     fn right_to_left_rows() {
-        let row = |words: &[&str]| -> Vec<Piece> { words.iter().map(|w| Piece { w: 1.0, h: 1.0, what: What::Reply(w.to_string()), gap: 1.0, dir: direction(w) }).collect() };
-        let seen = |r: Vec<Piece>| r.into_iter().map(|p| if let What::Reply(t) = p.what { t } else { String::new() }).collect::<Vec<_>>().join(" ");
-        assert_eq!(seen(order(row(&["a", "b", "c"]), false)), "a b c");
-        assert_eq!(seen(order(row(&["אחת", "שתיים", "two", "words"]), true)), "two words שתיים אחת");
-        assert_eq!(seen(order(row(&["hi", "אחת", "שתיים", "ok"]), false)), "hi שתיים אחת ok");
+        // (letters as wide as 10, spaces too)
+        let measure = |t: &str, _: &FontId| vec2(t.chars().count() as f32 * 10.0, 10.0);
+        let f = font(10.0);
+        let seen = |said: &str, width: f32, name: Option<&str>| {
+            let mut fl = Flow { measure: &measure, width, x: 0.0, y: 0.0, row_h: 10.0, head: vec![], row: vec![], rows: vec![], said: String::new(), rtl: bidi::starts_rtl(said), runs: vec![] };
+            if let Some(n) = name {
+                fl.push_head(measure(n, &f).x, 10.0, What::Name(n.into(), Color32::WHITE), 0.0);
+            }
+            for w in said.split(' ') {
+                let z = measure(w, &f);
+                match w.strip_prefix('*') {
+                    Some(_) => fl.push(z.x, z.y, What::Emote(vec![]), SIGN, 10.0),
+                    None if w.starts_with('@') => fl.push(z.x, z.y, What::Text(w.into(), Color32::WHITE, f.clone()), WORD, 10.0),
+                    None => fl.push(z.x, z.y, What::Text(w.into(), Color32::WHITE, f.clone()), w, 10.0),
+                }
+            }
+            fl.end();
+            // as it's read from left to right, letter by letter
+            let mut rows: Vec<String> = vec![];
+            let mut last = (-1.0, 0.0);
+            for r in &fl.runs {
+                if r.r.top() != last.0 {
+                    rows.push(" ".repeat((r.r.left() / 10.0).round() as usize));
+                    last = (r.r.top(), r.r.left());
+                }
+                let gap = ((r.r.left() - last.1) / 10.0).round();
+                assert!(gap >= 0.0, "{:?}", fl.runs);
+                let row = rows.last_mut().unwrap();
+                row.push_str(&" ".repeat(gap as usize));
+                match &r.what {
+                    What::Text(t, ..) if bidi::has_rtl(t) => row.push_str(&bidi::reversed(t)),
+                    What::Text(t, ..) | What::Name(t, _) => row.push_str(t),
+                    _ => row.push_str("**"),
+                }
+                last.1 = r.r.right();
+            }
+            rows
+        };
+        assert_eq!(seen("a b c", 900.0, None), ["a b c"]);
+        assert_eq!(seen("אחת שתיים two words", 190.0, None), ["two words םייתש תחא"]);
+        assert_eq!(seen("hi אחת שתיים ok", 900.0, None), ["hi םייתש תחא ok"]);
+        // signs beside words
+        assert_eq!(seen("LOL זה טוב!!!", 900.0, None), ["LOL בוט הז!!!"]);
+        assert_eq!(seen("זה LOL!!! (טוב)", 150.0, None), ["(בוט) !!!LOL הז"]);
+        // a number goes with the English word before it
+        assert_eq!(seen("יש Windows 11 חדש", 170.0, None), ["שדח Windows 11 שי"]);
+        assert_eq!(seen("עוד 5 10 דקות", 130.0, None), ["תוקד 10 5 דוע"]);
+        // emotes, mentions, the name in front, and rows
+        assert_eq!(seen("שלום @dan *K מה", 150.0, None), ["המ ** @dan םולש"]);
+        assert_eq!(seen("שלום לכם", 200.0, Some("dan:")), ["dan:        םכל םולש"]);
+        assert_eq!(seen("אחת שתיים שלוש", 90.0, None), ["םייתש תחא", "     שולש"]);
+        assert_eq!(seen("ab cd ef", 50.0, None), ["ab cd", "ef"]);
     }
 
     #[test]

@@ -697,7 +697,6 @@ impl App {
     // ------------------------------------------------------------------ playback
 
     fn options(&self) -> Options {
-        let dir = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_default().join("Pictures").join("Twitch");
         Options {
             volume: self.settings.volume,
             hwdec: self.settings.hwdec,
@@ -707,7 +706,7 @@ impl App {
             compressor: self.settings.compressor,
             // (a live stream you rewind isn't a recording you sit down for)
             speed: if self.now.as_ref().is_some_and(Now::keeps_speed) { self.settings.speed } else { 1.0 },
-            screenshot_dir: dir,
+            screenshot_dir: crate::tools::pictures_dir().join("Twitch"),
         }
     }
 
